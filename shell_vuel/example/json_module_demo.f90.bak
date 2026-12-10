@@ -1,0 +1,47 @@
+program json_module_demo
+  !! Read a model configuration with json-fortran -- the shape of what
+  !! material/pann.f90 will do with simulations/<job>/pann/model.json.
+  !!
+  !! Run from the project root, which is where `fpm run` starts:
+  !!     fpm run --example json_module_demo
+  use json_module, only: json_file
+  implicit none
+
+  character(len=*), parameter :: CONFIG_FILE = 'example/assets/dummy.json'
+
+  character(len=:), allocatable :: activation, err
+  integer, allocatable :: width_sizes(:)
+  type(json_file) :: config
+  logical :: ok, found
+
+  call config%initialize()
+
+  ! Check before printing: on a parse error `config` holds nothing, so
+  ! printing first would report an empty document rather than the problem.
+  call config%load(filename=CONFIG_FILE)
+  call config%check_for_errors(ok, err)
+  if (.not. ok) then
+    write(*, '(a)') 'cannot parse '//CONFIG_FILE//': '//err
+    stop 1
+  end if
+
+  call config%print()
+
+  call config%get('activation', activation, found)
+  if (.not. found) then
+    write(*, '(a)') 'no "activation" key in '//CONFIG_FILE
+    stop 1
+  end if
+  write(*, '(a)') 'activation: '//activation
+
+  call config%get('width_sizes', width_sizes, found)
+  if (.not. found) then
+    write(*, '(a)') 'no "width_sizes" key in '//CONFIG_FILE
+    stop 1
+  end if
+  write(*, '(a,*(g0,1x))') 'width_sizes: ', width_sizes
+
+
+
+  call config%destroy()
+end program

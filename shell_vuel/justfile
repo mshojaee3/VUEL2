@@ -1,0 +1,159 @@
+# https://just.systems
+set windows-shell := ["cmd.exe", "/c"]
+
+# Compile flags, minus `/c`, `%P` and `/include:%I` of Abaqus's `compile_fortran`.
+# ABAQUS_JOB_FFLAGS is the line of a job whose abaqus_v6.env filters the flags,
+# as simulations/SemiCyl/latest does. `just bench-abaqus` times this build.
+# FPM_FFLAGS adds them back: it mirrors Abaqus's own line, so fpm builds the
+# sources the way the Abaqus driver would by default, and the SNaN fill stays on
+# in `just test`, where it exposes reads of uninitialized locals.
+# fpm passes FPM_FFLAGS to the link step as well as to every compile, so `/c`
+# would leave the executables unlinked and `%P` would reach ifort as a bogus
+# source file. `/libs:dll /threads` stand in for the DLL runtime that Abaqus
+# picks on its link line, which fpm has no equivalent for.
+export FPM_FC := "ifort"
+export ABAQUS_JOB_FFLAGS := "/fpp /extend-source /DABQ_WIN86_64 /DABQ_FORTRAN /iface:cref /recursive /Qauto /align:array64byte /Qpc64 /Qprec-div /Qprec-sqrt /Qfma- /fp:precise /Qimf-arch-consistency:true /Qfp-speculation:safe /Qprotect-parens /reentrancy:threaded /QxSSE3 /libs:dll /threads /include:C:/SIMULIA/CAE/2019"
+export FPM_FFLAGS := ABAQUS_JOB_FFLAGS + " /Qfp-stack-check /Qinit=snan /Qinit=arrays /QaxAVX"
+
+# Forward slashes: fypp evaluates -DMATERIALS_JSON='...' as a Python string
+# literal, where the backslashes of a Windows path are escapes ('C:\Users'
+# is a SyntaxError). None of these paths may contain spaces: FYPP_FLAGS is
+# split on whitespace, and `just` does not preserve quoting through cmd.exe.
+root_dir := replace(justfile_directory(), '\', '/')
+
+# Backslashes for cmd.exe built-ins such as rmdir and del, which read the
+# forward slashes of root_dir as switches.
+root_dir_native := justfile_directory()
+
+invocation_dir := replace(invocation_directory_native(), '\', '/')
+
+# The manifest the codegen recipes compile in: this simulation's, when
+# invoked from a directory that has one, else the repo's development default
+# (which is what you get from the project root, where there is no
+# materials.json).
+default_materials_json := root_dir + "/fypp_codegen/default_materials.json"
+
+default_amalgamated_out := root_dir + "/dist/amalgamated.for"
+
+# The manifest is passed to fypp_preprocess.py per recipe (--materials-json)
+# rather than baked in here, because `test` deliberately pins a different one
+# and an exported variable cannot be overridden per recipe: under
+# `cmd.exe /c` a `set` on one recipe line is a separate process, and in a
+# `&&` chain cmd expands %VAR% before the `set` ever runs.
+export FYPP_FLAGS := "-M " + root_dir + "/fypp_codegen -m materials_codegen -I " + root_dir + "/include"
+
+# Recipes run in the directory holding this justfile, so tools\ and fpm.toml
+# are always in reach -- no `cd` needed, and no imported-justfile caveat now
+# that there is only one. The two abq-* recipes are the exception: Abaqus
+# writes its output next to the model, so they `cd /d` to invocation_dir.
+
+[doc("Install the Python tooling (fypp, uv-managed deps).")]
+python-env:
+    uv sync --all-extras --all-groups
+
+# Loads the Intel oneAPI Fortran environment and confirms ifort is on PATH.
+# Standalone diagnostic only: `call`-ed env vars only persist within the
+# process that set them, and `just` gives each recipe its own subprocess,
+# so this recipe's PATH changes don't reach any other recipe.
+[doc("Diagnostic: load Intel oneAPI and confirm ifort is on PATH.")]
+intel-env:
+    cmd /c {{ root_dir }}\tools\env.bat
+
+# Which manifest the codegen recipes would compile in from here.
+[doc("Print which materials.json would be compiled in from here.")]
+materials materials_json=default_materials_json:
+    @echo materials: {{ materials_json }} (pinned)
+
+[doc("Pre-process source files using fypp.")]
+preprocess materials_json=default_materials_json: python-env (materials materials_json)
+    uv run {{ root_dir }}/tools/fypp_preprocess.py --materials-json {{ materials_json }}
+
+# build/test `call` env.bat inline (not via the `env` recipe) so the oneAPI
+# PATH changes stay in the same cmd.exe process as the fpm invocation.
+[doc("Compile with the invocation directory's materials.")]
+build materials_json=default_materials_json: (preprocess materials_json)
+    call {{ root_dir }}\tools\env.bat && \
+    fpm build
+
+# Pinned to default_materials_json from any directory: the expected values in
+# test/test_material_*.f90 are literals mirroring fypp_codegen/
+# default_shell_linear.json and default_shell_pann/, so a suite built
+# against a simulation's materials would fail on parameters, not on logic.
+# Arguments are test-drive filters: `just test material_linear` runs one
+# suite, `just test material_linear response-general` one test.
+[doc("Run the unit suite, always against the default materials.")]
+test *args: (preprocess default_materials_json)
+    call {{root_dir}}\tools\env.bat && \
+    fpm test -- {{ args }}
+
+# Pinned to the default materials like `test`: nothing in example/ depends on
+# a simulation's model, and pinning keeps src/_generated consistent with what
+# the last `just test` built, so switching between the two costs no rebuild.
+[doc("Build and run an example/ program, e.g. `just example bench_linear_forward`.")]
+example name: (preprocess default_materials_json)
+    call {{ root_dir }}\tools\env.bat && \
+    fpm run --example {{ name }}
+
+# Also removes src/_generated/, the fypp output tools/fypp_preprocess.py
+# writes, and dist/amalgamated.for (fpm clean only knows about build/).
+[doc("Remove build/, the generated fypp sources and the amalgamated subroutine.")]
+clean:
+    if exist {{ root_dir_native }}\src\_generated rmdir /s /q {{ root_dir_native }}\src\_generated
+    if exist {{ root_dir_native }}\dist\amalgamated.for del {{ root_dir_native }}\dist\amalgamated.for
+    fpm clean --all
+
+# Writes dist/amalgamated.for from the fypp templates expanded with
+# materials_json. One shared output at the repo root, which is what
+# simulations/*/run.py resolves as ..\..\dist\amalgamated.for; every recipe
+# that consumes it regenerates it first, so it is never stale within a
+# command.
+[doc("Write dist/amalgamated.for using the invocation directory's materials.")]
+amalgamate materials_json=default_materials_json out=default_amalgamated_out: (preprocess materials_json)
+    uv run {{ root_dir }}/tools/amalgamate.py \
+    --src {{ root_dir }}/src \
+    --out {{ out }}
+
+bench_abaqus_dir := root_dir + "/build/bench-abaqus"
+bench_abaqus_amalgamated := bench_abaqus_dir + "/amalgamated.for"
+
+# Times bench_pann and time_vuel as built into the Abaqus subroutine: one
+# amalgamated.for with these materials, ABAQUS_JOB_FFLAGS and the
+# vaba_param.inc of `precision` (single or double), pinned to one P-core. The
+# `example` recipe times the fpm build instead, which differs in all three.
+[doc("Time bench_pann and time_vuel in the build Abaqus runs, e.g. `just bench-abaqus simulations/SemiCyl/latest/materials.json single`.")]
+bench-abaqus materials_json=default_materials_json precision="single": (amalgamate materials_json bench_abaqus_amalgamated)
+    call {{ root_dir }}\tools\env.bat && \
+    uv run {{ root_dir }}/tools/bench_abaqus.py \
+    --build-dir {{ bench_abaqus_dir }} \
+    --precision {{ precision }} \
+    --materials {{ materials_json }}
+
+# Compiles the subroutine into explicitU libraries in the invocation
+# directory, built with that directory's materials. `abaqus make` has to run
+# next to the source: it compiles into the working directory but looks for
+# the object file beside the source, so a source elsewhere fails after the
+# single-precision link. Hence build in dist/ and copy the DLLs over.
+# `abaqus make` also refuses to overwrite a previous build's DLLs -- while
+# still exiting 0 -- so those are deleted first; otherwise the stale ones
+# would be copied. Backslashes for `copy`, which reads a forward slash as a
+# switch; unquoted, because `just` escapes inner quotes as \" and cmd.exe does
+# not unescape them.
+# [doc("Build the Abaqus user subroutine into the invocation directory.")]
+# abq-make materials_json=default_materials_json: amalgamate
+#     @echo Make user-defined subroutine in Abaqus 2019x: {{ materials_json }}
+#     call {{ root_dir }}\tools\env.bat && \
+#     cd /d {{ root_dir }}/dist && \
+#     (if exist explicitU* del /q explicitU* amalgamated-xpl*.obj) && \
+#     abq2019 make library=amalgamated.for && \
+#     copy /y explicitU*.dll {{ invocation_directory_native() }}
+
+# Amalgamates with this simulation's materials, then starts CAE from the
+# invocation directory, passing `args` through to `abq2019 cae` (e.g.
+# `just abq-cae script=run.py`) -- run.py submits the job from CAE's working
+# directory, which has to be the one holding model.inp.
+[doc("Amalgamate, then start Abaqus/CAE from the invocation directory with `args` (e.g. script=run.py).")]
+abq-cae materials_json amalgamated_out *args: (amalgamate materials_json amalgamated_out)
+    @echo Run Abaqus 2019x CAE: {{ args }}
+    call {{ root_dir }}\tools\env.bat && \
+    cd /d {{ invocation_dir }} && \
+    abq2019 cae {{ args }}

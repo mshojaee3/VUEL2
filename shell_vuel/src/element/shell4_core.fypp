@@ -1,0 +1,891 @@
+module element_shell4_core
+  !! Element internals: the total-Lagrangian director element (shell4_force,
+  !! corelem) and its helpers. The VUEL wrapper only adapts Abaqus's arrays to
+  !! them. Equation numbers refer to the element documentation.
+  !!
+  !! These live in a module rather than as bare external subroutines
+  !! because corelem takes a polymorphic material (class(material_t)) and
+  !! an assumed-shape state array -- both of which REQUIRE an explicit
+  !! interface at the call site. Called as externals they compile without
+  !! complaint and then pass plain addresses where the callee expects
+  !! descriptors, which shows up as an access violation inside the Abaqus
+  !! packager rather than as a compiler error.
+  use kinds, only: wp
+  use material_base, only: material_t
+  implicit none
+  private
+
+  public :: shell4_force, corelem, lumped_nodal_mass, rotary_scale, quad_area, &
+            update_rotations, cross_product, &
+            make_orthonormal_frame, covariant_basis, to_local, &
+            gl_eps, shell_kinematics, inv_2d, ref_geometry
+  public :: dN1dxi
+  public :: nsv_per_ip, nsvars_required
+  public :: kMatSlot, kStateIntervals, nIP, nEps, nSig, nSvarsCore, nSvarsRot, CWAVE_SAFETY, &
+            DRILL_SCALE, DAMP_TRANS, DAMP_ROT, DAMP_BETA, ROT_SCALE_EPS, &
+            jMassCalc, jIntForceAndDtStable, jExternForce, &
+            iProcedure, iNglgeom, iOpCode, nFlags, &
+            iElPd, iElCd, iElIe, iElTs, iElDd, iElBv, iElDe, iElHe, iElKe, &
+            iElTh, iElDmd, iElDc, nElEnergy, &
+            iPredValueNew, iPredValueOld, nPred, &
+            iStepTime, iTotalTime, nTime
+  public :: nDimSurf, nNodes, nDofNode, nDofElem, nDimSpace
+
+  ! ===========================================================================
+  ! user-defined parameters
+
+  !> jprops layout: which registry slot this element type draws its
+  !> material from. Populated from the manifest by VEXTERNALDB.
+  integer, parameter :: kMatSlot = 1
+  !> jprops layout: evenly spaced intervals per step at which the element
+  !> state is written (docs/vuel-state-output.md). Optional; 0 = off.
+  integer, parameter :: kStateIntervals = 2
+  !> Integration points whose state lives in svars: 4 membrane/bending
+  !> (2x2) + 1 reduced shear.
+  integer, parameter :: nIP = 5
+  !> Per-integration-point svars layout (1-based within the IP block):
+  !>   [ eps(8) | sig(8) | material state(mat%nstatev) ]
+  !> The element holds nIP such blocks back to back, followed by the nSvarsRot
+  !> values of the nodal rotations.
+  integer, parameter :: svEps = 1,  nEps = 8, &
+                        svSig = svEps + nEps, nSig = 8, &
+                        svMat = svSig + nSig
+  !> Core (material-independent) values per integration point.
+  integer, parameter :: nSvarsCore = svMat - 1
+  !> Safety factor for the wave speed
+  real(wp), parameter :: CWAVE_SAFETY=0.10_wp
+
+  !> Numerical parameters, internal to the VUEL. Unlike the material data
+  !> these are not physical and do not come from the manifest.
+  !> Drilling stiffness k = DRILL_SCALE*gref*t*A/4 of (18.17)
+  real(wp), parameter :: DRILL_SCALE = 1.0e-2_wp
+  !> Mass-proportional damping coefficients, for the translations and for the
+  !> rotations (drilling included). One tenth of the SemiCyl damping of 4955268,
+  !> which used area 1.0 in place of the element area A = 0.0242970 (t = 0.03):
+  !> DAMP_TRANS = 0.2/A,
+  !> DAMP_ROT = 0.2*(t**2 + a)/(A*(t**2 + a*A)), with a = 0.8
+  ! real(wp), parameter :: DAMP_TRANS = 8.231481_wp, DAMP_ROT = 324.1583_wp
+  real(wp), parameter :: DAMP_TRANS = 10.0_wp, DAMP_ROT = 10.0_wp
+  !> Stiffness-proportional (Rayleigh beta) damping; 0 switches it off.
+  !> Damps high-frequency ringing (mass-prop. damping cannot). Keep SMALL:
+  !> it shrinks the true stable dt by ~DAMP_BETA*omega_max/2, and the element
+  !> still reports the undamped estimate. Start 2.0e-5_wp; halve if unstable.
+  real(wp), parameter :: DAMP_BETA = 0.0_wp
+  !> Fraction epsilon of the moment of inertia of the nodal masses that the
+  !> scaled rotary inertia approaches for a thin shell, (18.10a)
+  real(wp), parameter :: ROT_SCALE_EPS = 0.25_wp
+  !> Increments between re-orthonormalizations of the nodal rotations
+  integer, parameter :: ROT_ORTHO_INTERVAL = 1000
+  !> Squared rotation angle below which the Rodrigues coefficients come from
+  !> their series; the first neglected term is below double precision rounding
+  real(wp), parameter :: ROT_SERIES_LIMIT = 1.0e-4_wp
+
+  ! ===========================================================================
+  ! built-in Abaqus parameters
+  !> Operational code keys
+  integer, parameter :: jMassCalc            = 1, &
+                        jIntForceAndDtStable = 2, &
+                        jExternForce         = 3
+  !> Flag indices
+  integer, parameter :: iProcedure = 1, iNglgeom = 2, iOpCode = 3, nFlags = 3
+  !> Energy array indices
+  integer, parameter :: iElPd = 1, &
+                        iElCd = 2, &
+                        iElIe = 3, &
+                        iElTs = 4, &
+                        iElDd = 5, &
+                        iElBv = 6, &
+                        iElDe = 7, &
+                        iElHe = 8, &
+                        iElKe = 9, &
+                        iElTh = 10, &
+                        iElDmd = 11, &
+                        iElDc = 12, &
+                        nElEnergy = 12
+  !> Predefined variables indices
+  integer, parameter :: iPredValueNew = 1, &
+                        iPredValueOld = 2, &
+                        nPred         = 2
+  !> Time indices
+  integer, parameter :: iStepTime  = 1, &
+                        iTotalTime = 2, &
+                        nTime      = 2
+
+  ! ===========================================================================
+  ! element properties
+
+  !> Domain dimension
+  integer, parameter :: nDimSpace = 3
+  !> Dimensionality of the finite element
+  integer, parameter :: nDimSurf = 2
+  !> Number of Gauss quadrature points per dimension
+  integer, parameter :: nGP = 2
+  !> Number of element nodes
+  integer, parameter :: nNodes = 4
+  !> Number of nodal DOFs
+  integer, parameter :: nDofNode = 6
+  !> Number of element DOFs
+  integer, parameter :: nDofElem = nNodes * nDofNode
+  !> Values of the nodal rotations in svars: one 3x3 matrix R - I per node
+  integer, parameter :: nSvarsRot = nDimSpace * nDimSpace * nNodes
+
+  ! ===========================================================================
+  ! compile-time computations
+  !> Collocation point for 2-point Gauss quadrature; pt = 1 / sqrt(3)
+  real(wp), parameter :: qp2 = 1 / sqrt(3.0_wp)
+  real(wp), parameter :: qp2s(2) = [-qp2, qp2]
+  !> Shape function values and gradients for 2-point Gauss quadrature
+#:mute
+#:def N4_VALS(xi, eta)
+         0.25_wp * (1.0_wp - ${xi}$) * ( 1.0_wp - ${eta}$), &
+         0.25_wp * (1.0_wp + ${xi}$) * ( 1.0_wp - ${eta}$), &
+         0.25_wp * (1.0_wp + ${xi}$) * ( 1.0_wp + ${eta}$), &
+         0.25_wp * (1.0_wp - ${xi}$) * ( 1.0_wp + ${eta}$) &
+#:enddef
+#:def N4_DXI(eta)
+        -0.25_wp * (1.0_wp - ${eta}$), &
+         0.25_wp * (1.0_wp - ${eta}$), &
+         0.25_wp * (1.0_wp + ${eta}$), &
+        -0.25_wp * (1.0_wp + ${eta}$) &
+#:enddef
+#:def N4_DETA(xi)
+        -0.25_wp * (1.0_wp - ${xi}$), &
+        -0.25_wp * (1.0_wp + ${xi}$), &
+         0.25_wp * (1.0_wp + ${xi}$), &
+         0.25_wp * (1.0_wp - ${xi}$) &
+#:enddef
+#:endmute
+   !> N4(:, ip) holds the nodal values at ip = 2*(ig-1) + jg, the order
+   !> corelem visits the 2x2 points in.
+   real(wp), parameter :: N4(nNodes, nGP*nGP) = reshape([ &
+#:for i in range(1, 3)
+   #:for j in range(1, 3)
+      [ &
+         @:N4_VALS(qp2s(${i}$), qp2s(${j}$))
+      ] #{if not(i == 2 and j == 2)}#,#{endif}# &
+   #:endfor
+#:endfor
+   ], [nNodes, nGP*nGP])
+   !> dN4dxi(:, k, ip) holds d/dxi (k = 1) and d/deta (k = 2) of the nodal
+   !> values at ip = 2*(ig-1) + jg, the order corelem visits the 2x2 points in.
+   real(wp), parameter :: dN4dxi(nNodes, nDimSurf, nGP*nGP) = reshape([ &
+#:for i in range(1, 3)
+   #:for j in range(1, 3)
+      [ &
+         @:N4_DXI(qp2s(${j}$))
+      ], &
+      [ &
+         @:N4_DETA(qp2s(${i}$))
+      ] #{if not(i == 2 and j == 2)}#,#{endif}# &
+   #:endfor
+#:endfor
+   ], [nNodes, nDimSurf, nGP*nGP])
+  
+  !> Shape function values, and gradients for 1-point Gauss quadrature
+  !> with qp1 = 0.0_wp and qp1s = [0.0_wp]
+  real(wp), parameter :: N1(nNodes) = [0.25_wp, 0.25_wp, 0.25_wp, 0.25_wp]
+  real(wp), parameter :: dN1dxi(nNodes, nDimSurf) = reshape([ &
+     -0.25_wp, -0.25_wp, &
+      0.25_wp, -0.25_wp, &
+      0.25_wp,  0.25_wp, &
+     -0.25_wp,  0.25_wp  &
+  ], [nNodes, nDimSurf], order=[2, 1])
+   
+  !> Scratch arrays of shell4_force, held by the caller.
+  !> Abaqus's default compile line has /Qauto /Qinit=snan /Qinit=arrays, which
+  !> fill every local array with signalling NaNs on every call. Only a case
+  !> whose abaqus_v6.env filters these flags avoids the fill.
+  !> As locals of shell4_force these arrays would be filled once per element,
+  !> about 0.3 us per element call; one variable of this type in the VUEL is
+  !> filled once per block. Nothing in it carries over between elements.
+  !> shell4_force uses the components as work%name: through associate names
+  !> ifort adds a run-time contiguity check at every call that passes them.
+  !> Trailing comments give the symbols of the element documentation.
+  type, public :: shell4_work_t
+     real(wp) :: rbar(nDimSpace, nDimSpace, nNodes) ! R_I - I
+     real(wp) :: x_cen_ref(nDimSpace)
+     real(wp) :: frame_ref(nDimSpace, nDimSpace)
+     real(wp) :: x_ref_loc(nDimSurf, nNodes)
+     real(wp) :: dx_ref_glob(nDimSpace, nNodes)
+     real(wp) :: dNdx(nNodes, nDimSurf, nIP), detJ(nIP)
+     real(wp) :: dd(nDimSpace, nNodes)             ! dd_I = R_I N - N
+     real(wp) :: d_node(nDimSpace, nNodes)         ! d_I = N + dd_I
+     real(wp) :: tan_ref(nDimSpace, nDimSurf)      ! X,a
+     real(wp) :: tan_cur(nDimSpace, nDimSurf)      ! x,a
+     real(wp) :: grad_u(nDimSpace, nDimSurf)       ! u,a
+     real(wp) :: grad_d(nDimSpace, nDimSurf)       ! d,a
+     real(wp) :: dd_ip(nDimSpace), d_ip(nDimSpace) ! d - N, d
+     real(wp) :: f_a(nDimSpace, nDimSurf)          ! force per N_I,a in add_mb_force
+     real(wp) :: m_a(nDimSpace, nDimSurf)          ! moment per N_I,a in add_mb_force
+     real(wp) :: t_a(nDimSpace, nDimSurf)          ! t_a = R_I E_a in add_drill_force
+     real(wp) :: deps(nEps), sig_visc(nEps)        ! eps^{n+1} - eps^n, c0 deps
+  end type
+
+contains
+
+   subroutine shell4_force(x_ref_glob, u_glob, du_glob, v_glob, mat, sv, dtime, kinc, beta, &
+                           f_glob, e_int, char_len, ok, work)
+     !! Global nodal forces and moments of one element:
+     !!   (1) update the nodal rotations in sv;
+     !!   (2) build the reference frame with its normal N, the shape gradients
+     !!       in that frame, and the director offsets dd_I = R_I N - N, (18.13);
+     !!   (3) call corelem with them, and add the mass damping.
+     !! ok is false for a degenerate element; f_glob, e_int and char_len are
+     !! then undefined.
+     real(wp), intent(in) :: x_ref_glob(nDimSpace, nNodes)
+     real(wp), intent(in) :: u_glob(nDofNode, nNodes), v_glob(nDofNode, nNodes)
+     real(wp), intent(in) :: du_glob(nDofNode, nNodes)
+     class(material_t), intent(in) :: mat
+     real(wp), intent(inout) :: sv(:)
+     real(wp), intent(in) :: dtime
+     integer, intent(in) :: kinc
+     !! increment number; all elements at a node re-orthonormalize in the same one
+     real(wp), intent(in) :: beta
+     !! stiffness-proportional damping coefficient, see corelem
+     real(wp), intent(out) :: f_glob(nDofNode, nNodes)
+     real(wp), intent(out) :: e_int
+     !! internal energy
+     real(wp), intent(out) :: char_len
+     !! characteristic length for the stable time increment
+     logical, intent(out) :: ok
+     type(shell4_work_t), intent(inout) :: work
+     !! scratch, see shell4_work_t
+
+     integer :: i, j, node, iv
+     real(wp) :: area, m_trans, m_rot
+     logical :: degenerate
+
+     ok = .false.
+     degenerate = .false.
+
+     ! --- nodal rotations, ahead of the checks: a degenerate element stays in
+     ! step with its nodes ---
+     iv = nIP*nsv_per_ip(mat)
+     do node = 1, nNodes
+        do j = 1, nDimSpace
+           do i = 1, nDimSpace
+              iv = iv + 1
+              work%rbar(i, j, node) = sv(iv)
+           end do
+        end do
+     end do
+     ! At kinc = 0 the increment is empty and du is not one: in a run with domains,
+     ! Abaqus leaves unrelated values in its rotational entries on one rank.
+     if (kinc .gt. 0) call update_rotations(du_glob, kinc, work%rbar)
+     iv = nIP*nsv_per_ip(mat)
+     do node = 1, nNodes
+        do j = 1, nDimSpace
+           do i = 1, nDimSpace
+              iv = iv + 1
+              sv(iv) = work%rbar(i, j, node)
+           end do
+        end do
+     end do
+
+     ! TODO: Does x_cen_ref correspond to the interpolation value at xi, eta = 0?
+     work%x_cen_ref = sum(x_ref_glob, dim=2)/nNodes ! Coordinate of the reference centroid
+
+     ! --- reference frame, from the covariant basis at the element centre ---
+     call covariant_basis(x_ref_glob, work%frame_ref(:, 1:2))
+     call make_orthonormal_frame(work%frame_ref(:, 1), work%frame_ref(:, 2), &
+                                 work%frame_ref(:, 3), degenerate)
+     if (degenerate) return
+
+     ! --- nodal positions relative to the centroid ---
+     do node = 1, nNodes
+        work%dx_ref_glob(:, node) = x_ref_glob(:, node) - work%x_cen_ref
+     end do
+
+     ! --- local reference coordinates ---
+     call to_local(work%frame_ref, work%dx_ref_glob, work%x_ref_loc, nDimSurf, nNodes)
+
+     ! --- dN/d(local) and det(J) at all integration points ---
+     call ref_geometry(work%x_ref_loc, work%dNdx, work%detJ, degenerate)
+     if (degenerate) return
+
+     ! --- director offsets dd_I = R_I N - N, with N = frame_ref(:, 3) ---
+     do node = 1, nNodes
+        do i = 1, nDimSpace
+           work%dd(i, node) = work%rbar(i, 1, node)*work%frame_ref(1, 3) &
+                            + work%rbar(i, 2, node)*work%frame_ref(2, 3) &
+                            + work%rbar(i, 3, node)*work%frame_ref(3, 3)
+        end do
+     end do
+
+     ! --- strains, material and internal forces ---
+     call corelem(work%dNdx, work%detJ, work%dx_ref_glob, u_glob, work%dd, work%frame_ref(:, 3), &
+                  mat, sv, dtime, beta, f_glob, e_int, work)
+
+     ! The same area as in the mass branch, so the damping mass below
+     ! equals amass. It is positive: a zero area flags the reference
+     ! frame degenerate.
+     area = quad_area(x_ref_glob)
+
+     ! --- mass-proportional damping (18.22): f += damp * M * v ---
+     ! DAMP_TRANS on the translations, DAMP_ROT on the rotations.
+     ! (VUEL gets no automatic bulk viscosity; this replaces it)
+     if (DAMP_TRANS .gt. 0.0_wp .or. DAMP_ROT .gt. 0.0_wp) then
+        call lumped_nodal_mass(mat%rho, mat%t, x_ref_glob, area, m_trans, m_rot)
+        f_glob(1:3, :) = f_glob(1:3, :) + DAMP_TRANS * m_trans * v_glob(1:3, :)
+        f_glob(4:6, :) = f_glob(4:6, :) + DAMP_ROT * m_rot * v_glob(4:6, :)
+     endif
+
+     char_len = sqrt(area)
+     ok = .true.
+   end subroutine shell4_force
+
+
+   subroutine corelem(dNdx, detJ, x_ref, u_glob, dd, normal, mat, sv, dtime, beta, f_int, e_int, work)
+     !! Internal nodal forces and moments of one element in global components,
+     !! the quadrature of (18.8): rows 1:6 of B at the 2x2 points, rows 7:8 at the
+     !! centre; and the drilling stiffness (18.19). Nodal DOF order in f_int: f_I,
+     !! m_I, with m_I conjugate to the spatial virtual rotation of (18.4).
+     !!
+     !! Rayleigh-beta damping (18.23) adds the viscous resultants (18.24)
+     !!    beta c0 (eps^{n+1} - eps^n)/dtime
+     !! to the resultants in the forces only: not to the stored ones, and not to the
+     !! energy. The strain difference vanishes for a rigid motion of any size, which
+     !! B q_dot does not with the velocities half a step behind the configuration.
+     real(wp), intent(in) :: dNdx(nNodes, nDimSurf, nIP), detJ(nIP)
+     real(wp), intent(in) :: x_ref(nDimSpace, nNodes)
+     !! nodal positions, relative to any fixed point
+     real(wp), intent(in) :: u_glob(nDofNode, nNodes)
+     !! components 1:3 are the displacements
+     real(wp), intent(in) :: dd(nDimSpace, nNodes)
+     !! director offsets dd_I = R_I N - N
+     real(wp), intent(in) :: normal(nDimSpace)
+     !! element normal N
+     class(material_t), intent(in) :: mat
+     real(wp), intent(in) :: dtime, beta
+     real(wp), intent(inout) :: sv(:)
+     real(wp), intent(out) :: f_int(nDofNode, nNodes), e_int
+     type(shell4_work_t), intent(inout) :: work
+     !! scratch, see shell4_work_t
+
+     integer :: ig, jg, node
+     integer :: nsv, ip, k0
+     real(wp) :: wgt, detJ_ip, beta_dt
+     real(wp) :: eps(nEps), sig(nEps)
+
+     e_int = 0.0_wp
+     f_int = 0.0_wp
+
+     nsv = nsv_per_ip(mat)
+
+     ! The zero time increment at kinc = 0 has no rate
+     beta_dt = 0.0_wp
+     if (dtime .gt. 0.0_wp) beta_dt = beta/dtime
+
+     do node = 1, nNodes
+        work%d_node(:, node) = normal + dd(:, node)
+     end do
+
+     !-----------------------------------------------------------------------
+     !     Membrane + bending : 2x2 in-plane x 2-pt thickness
+     !-----------------------------------------------------------------------
+     do ig = 1, nGP
+        do jg = 1, nGP
+           ip = 2*(ig-1) + jg
+           wgt = 1.0_wp
+           detJ_ip = detJ(ip)
+
+           call shell_kinematics(x_ref, u_glob, dd, normal, N4(:,ip), dNdx(:,:,ip), work%tan_ref, work%tan_cur, &
+                                 work%grad_u, work%grad_d, work%dd_ip, work%d_ip, eps)
+
+           k0 = (ip-1)*nsv
+           if (beta_dt .gt. 0.0_wp) work%deps = eps - sv(k0+svEps:k0+svEps+nEps-1)
+           call ip_state_update(mat, sv(k0+1:k0+nsv), eps, dtime, sig)
+
+           ! TODO: Is this energy calculation also valid for non-linear material?
+           e_int = e_int + 0.5_wp * dot_product(eps(1:6), sig(1:6)) * detJ_ip * wgt
+
+           if (beta_dt .gt. 0.0_wp) call add_viscous_resultants(mat, work%deps, beta_dt, work%sig_visc, sig)
+           call add_mb_force(dNdx(:,:,ip), work%tan_cur, work%grad_d, work%d_node, sig, detJ_ip*wgt, &
+                             work%f_a, work%m_a, f_int)
+
+        end do
+     end do
+
+     !-----------------------------------------------------------------------
+     !     Transverse shear : 1-pt reduced in plane, 2-pt thickness
+     !-----------------------------------------------------------------------
+     wgt = 4.0_wp
+     detJ_ip = detJ(nIP)
+
+     call shell_kinematics(x_ref, u_glob, dd, normal, N1, dNdx(:,:,nIP), work%tan_ref, work%tan_cur, &
+                           work%grad_u, work%grad_d, work%dd_ip, work%d_ip, eps)
+
+     k0 = (nIP-1)*nsv
+     if (beta_dt .gt. 0.0_wp) work%deps = eps - sv(k0+svEps:k0+svEps+nEps-1)
+     call ip_state_update(mat, sv(k0+1:k0+nsv), eps, dtime, sig)
+
+     ! TODO: Is this energy calculation also valid for non-linear material?
+     e_int = e_int + 0.5_wp * (dot_product(eps(7:8), sig(7:8))) * detJ_ip * wgt
+
+     if (beta_dt .gt. 0.0_wp) call add_viscous_resultants(mat, work%deps, beta_dt, work%sig_visc, sig)
+     call add_shear_force(N1, dNdx(:,:,nIP), work%tan_cur, work%d_ip, work%d_node, sig, detJ_ip*wgt, f_int)
+
+     !-----------------------------------------------------------------------
+     !     Drilling stiffness : x,a and u,a at the centre, from above; detJ at
+     !     the centre is A/4
+     !-----------------------------------------------------------------------
+     call add_drill_force(dNdx(:,:,nIP), work%frame_ref, work%rbar, work%tan_cur, work%grad_u, &
+                          DRILL_SCALE*mat%gref*mat%t*detJ_ip, work%t_a, work%f_a, f_int, e_int)
+   end subroutine corelem
+
+
+   subroutine add_viscous_resultants(mat, deps, beta_dt, sig_visc, sig)
+      !! sig += beta/dtime c0 (eps^{n+1} - eps^n), (18.24), for the forces of one point.
+      class(material_t), intent(in) :: mat
+      real(wp), intent(in) :: deps(nEps)
+      !! eps^{n+1} - eps^n
+      real(wp), intent(in) :: beta_dt
+      !! beta/dtime
+      real(wp), intent(inout) :: sig_visc(nEps)
+      !! scratch
+      real(wp), intent(inout) :: sig(nEps)
+
+      call mat%c0_times(deps, sig_visc)
+      sig = sig + beta_dt*sig_visc
+   end subroutine
+
+
+   pure subroutine add_mb_force(dNdx, tan_cur, grad_d, d_node, sig, wdetJ, f_a, m_a, f_int)
+      !! Membrane and bending forces of one 2x2 point, B_I^T sig with rows 1:6 of
+      !! (18.7):
+      !!    f_I += w [N_I,1 (x,1 s1 + x,2 s3 + d,1 s4 + d,2 s6)
+      !!            + N_I,2 (x,2 s2 + x,1 s3 + d,2 s5 + d,1 s6)]
+      !!    m_I += w d_I x [N_I,1 (x,1 s4 + x,2 s6) + N_I,2 (x,2 s5 + x,1 s6)]
+      real(wp), intent(in) :: dNdx(nNodes, nDimSurf)
+      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
+      !! x,a and d,a at this point
+      real(wp), intent(in) :: d_node(nDimSpace, nNodes)
+      real(wp), intent(in) :: sig(nEps)
+      real(wp), intent(in) :: wdetJ
+      !! quadrature weight times detJ
+      real(wp), intent(inout) :: f_a(nDimSpace, nDimSurf), m_a(nDimSpace, nDimSurf)
+      !! scratch: the terms in round brackets above
+      real(wp), intent(inout) :: f_int(nDofNode, nNodes)
+      integer :: aNode
+      real(wp) :: dux, duy, ax, ay, az
+
+      f_a(:, 1) = tan_cur(:, 1)*sig(1) + tan_cur(:, 2)*sig(3) + grad_d(:, 1)*sig(4) + grad_d(:, 2)*sig(6)
+      f_a(:, 2) = tan_cur(:, 2)*sig(2) + tan_cur(:, 1)*sig(3) + grad_d(:, 2)*sig(5) + grad_d(:, 1)*sig(6)
+      m_a(:, 1) = tan_cur(:, 1)*sig(4) + tan_cur(:, 2)*sig(6)
+      m_a(:, 2) = tan_cur(:, 2)*sig(5) + tan_cur(:, 1)*sig(6)
+
+      do aNode = 1, nNodes
+         dux = wdetJ * dNdx(aNode, 1)
+         duy = wdetJ * dNdx(aNode, 2)
+         f_int(1:3,aNode) = f_int(1:3,aNode) + dux * f_a(:, 1) + duy * f_a(:, 2)
+         ax = dux * m_a(1, 1) + duy * m_a(1, 2)
+         ay = dux * m_a(2, 1) + duy * m_a(2, 2)
+         az = dux * m_a(3, 1) + duy * m_a(3, 2)
+         f_int(4,aNode) = f_int(4,aNode) + d_node(2,aNode) * az - d_node(3,aNode) * ay
+         f_int(5,aNode) = f_int(5,aNode) + d_node(3,aNode) * ax - d_node(1,aNode) * az
+         f_int(6,aNode) = f_int(6,aNode) + d_node(1,aNode) * ay - d_node(2,aNode) * ax
+      end do
+   end subroutine
+
+
+   pure subroutine add_shear_force(N, dNdx, tan_cur, d_ip, d_node, sig, wdetJ, f_int)
+      !! Transverse shear forces of the reduced point, B_I^T sig with rows 7:8 of
+      !! (18.7):
+      !!    f_I += w (N_I,1 s7 + N_I,2 s8) d
+      !!    m_I += w N_I d_I x (x,1 s7 + x,2 s8)
+      real(wp), intent(in) :: N(nNodes), dNdx(nNodes, nDimSurf)
+      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), d_ip(nDimSpace)
+      !! x,a and d at this point
+      real(wp), intent(in) :: d_node(nDimSpace, nNodes)
+      real(wp), intent(in) :: sig(nEps)
+      real(wp), intent(in) :: wdetJ
+      !! quadrature weight times detJ
+      real(wp), intent(inout) :: f_int(nDofNode, nNodes)
+      integer :: aNode
+      real(wp) :: ax, ay, az, wN
+
+      ax = tan_cur(1, 1)*sig(7) + tan_cur(1, 2)*sig(8)
+      ay = tan_cur(2, 1)*sig(7) + tan_cur(2, 2)*sig(8)
+      az = tan_cur(3, 1)*sig(7) + tan_cur(3, 2)*sig(8)
+
+      do aNode = 1, nNodes
+         f_int(1:3,aNode) = f_int(1:3,aNode) &
+                          + wdetJ * (dNdx(aNode, 1) * sig(7) + dNdx(aNode, 2) * sig(8)) * d_ip
+         wN = wdetJ * N(aNode)
+         f_int(4,aNode) = f_int(4,aNode) + wN * (d_node(2,aNode) * az - d_node(3,aNode) * ay)
+         f_int(5,aNode) = f_int(5,aNode) + wN * (d_node(3,aNode) * ax - d_node(1,aNode) * az)
+         f_int(6,aNode) = f_int(6,aNode) + wN * (d_node(1,aNode) * ay - d_node(2,aNode) * ax)
+      end do
+   end subroutine
+
+
+   pure subroutine add_drill_force(dNdx, frame, rbar, tan_cur, grad_u, kdrill, t_a, f_a, f_int, e_int)
+      !! Drilling stiffness at the nodes of one element, (18.15)-(18.19):
+      !!    S = t2 . x,1 - t1 . x,2,  C = t1 . x,1 + t2 . x,2,  th = atan2(S, C)
+      !!    e_int += 1/2 k th**2
+      !!    f_J += g (N_J,1 c1 + N_J,2 c2),  m_I += g (c1 x x,1 + c2 x x,2)
+      !! with t_a = R_I E_a, g = k th/(S**2 + C**2), c1 = C t2 - S t1 and
+      !! c2 = -C t1 - S t2. S is written in R_I - I and u,a, since E_b . X,a = delta_ab
+      !! cancels exactly.
+      real(wp), intent(in) :: dNdx(nNodes, nDimSurf)
+      !! N_J,a at the centre
+      real(wp), intent(in) :: frame(nDimSpace, nDimSpace)
+      !! element frame, E_a = frame(:, a)
+      real(wp), intent(in) :: rbar(nDimSpace, nDimSpace, nNodes)
+      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), grad_u(nDimSpace, nDimSurf)
+      !! x,a and u,a at the centre
+      real(wp), intent(in) :: kdrill
+      real(wp), intent(inout) :: t_a(nDimSpace, nDimSurf), f_a(nDimSpace, nDimSurf)
+      !! scratch: t_a, and the sums of g c1 and g c2
+      real(wp), intent(inout) :: f_int(nDofNode, nNodes), e_int
+      integer :: a, node
+      real(wp) :: s, c, den, th, g, c1x, c1y, c1z, c2x, c2y, c2z
+
+      f_a = 0.0_wp
+      do node = 1, nNodes
+         do a = 1, nDimSurf
+            t_a(:, a) = rbar(:, 1, node)*frame(1, a) + rbar(:, 2, node)*frame(2, a) + rbar(:, 3, node)*frame(3, a)
+         end do
+         s = dot_product(frame(:, 2), grad_u(:, 1)) - dot_product(frame(:, 1), grad_u(:, 2)) &
+           + dot_product(t_a(:, 2), tan_cur(:, 1)) - dot_product(t_a(:, 1), tan_cur(:, 2))
+         t_a = t_a + frame(:, 1:nDimSurf)
+         c = dot_product(t_a(:, 1), tan_cur(:, 1)) + dot_product(t_a(:, 2), tan_cur(:, 2))
+         den = s*s + c*c
+         ! Only a collapsed element has no angle
+         if (den .le. 0.0_wp) cycle
+         th = atan2(s, c)
+         g = kdrill*th/den
+         e_int = e_int + 0.5_wp*kdrill*th*th
+
+         c1x = g*(c*t_a(1, 2) - s*t_a(1, 1))
+         c1y = g*(c*t_a(2, 2) - s*t_a(2, 1))
+         c1z = g*(c*t_a(3, 2) - s*t_a(3, 1))
+         c2x = -g*(c*t_a(1, 1) + s*t_a(1, 2))
+         c2y = -g*(c*t_a(2, 1) + s*t_a(2, 2))
+         c2z = -g*(c*t_a(3, 1) + s*t_a(3, 2))
+         f_a(1, 1) = f_a(1, 1) + c1x
+         f_a(2, 1) = f_a(2, 1) + c1y
+         f_a(3, 1) = f_a(3, 1) + c1z
+         f_a(1, 2) = f_a(1, 2) + c2x
+         f_a(2, 2) = f_a(2, 2) + c2y
+         f_a(3, 2) = f_a(3, 2) + c2z
+         f_int(4, node) = f_int(4, node) + c1y*tan_cur(3, 1) - c1z*tan_cur(2, 1) + c2y*tan_cur(3, 2) - c2z*tan_cur(2, 2)
+         f_int(5, node) = f_int(5, node) + c1z*tan_cur(1, 1) - c1x*tan_cur(3, 1) + c2z*tan_cur(1, 2) - c2x*tan_cur(3, 2)
+         f_int(6, node) = f_int(6, node) + c1x*tan_cur(2, 1) - c1y*tan_cur(1, 1) + c2x*tan_cur(2, 2) - c2y*tan_cur(1, 2)
+      end do
+      do node = 1, nNodes
+         f_int(1:3, node) = f_int(1:3, node) + dNdx(node, 1)*f_a(:, 1) + dNdx(node, 2)*f_a(:, 2)
+      end do
+   end subroutine
+
+
+   pure subroutine shell_kinematics(x_ref, u_glob, dd, normal, N, dNdx, tan_ref, tan_cur, grad_u, grad_d, &
+                                    dd_ip, d_ip, eps)
+      !! The interpolated fields (18.2), (18.3) and the strains at one point. d,a
+      !! comes from dd_I alone, since the shape gradients sum to zero (16.1).
+      real(wp), intent(in) :: x_ref(nDimSpace, nNodes)
+      real(wp), intent(in) :: u_glob(nDofNode, nNodes)
+      real(wp), intent(in) :: dd(nDimSpace, nNodes)
+      real(wp), intent(in) :: normal(nDimSpace)
+      real(wp), intent(in) :: N(nNodes), dNdx(nNodes, nDimSurf)
+      real(wp), intent(out) :: tan_ref(nDimSpace, nDimSurf), tan_cur(nDimSpace, nDimSurf)
+      !! X,a and x,a
+      real(wp), intent(out) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
+      !! u,a and d,a
+      real(wp), intent(out) :: dd_ip(nDimSpace), d_ip(nDimSpace)
+      !! d - N and d
+      real(wp), intent(out) :: eps(nEps)
+      integer :: a, node
+
+      do a = 1, nDimSurf
+         tan_ref(:, a) = 0.0_wp
+         grad_u(:, a) = 0.0_wp
+         grad_d(:, a) = 0.0_wp
+         do node = 1, nNodes
+            tan_ref(:, a) = tan_ref(:, a) + dNdx(node, a) * x_ref(:, node)
+            grad_u(:, a) = grad_u(:, a) + dNdx(node, a) * u_glob(1:3, node)
+            grad_d(:, a) = grad_d(:, a) + dNdx(node, a) * dd(:, node)
+         end do
+         tan_cur(:, a) = tan_ref(:, a) + grad_u(:, a)
+      end do
+      dd_ip = 0.0_wp
+      do node = 1, nNodes
+         dd_ip = dd_ip + N(node) * dd(:, node)
+      end do
+      d_ip = normal + dd_ip
+
+      call gl_eps(tan_ref, tan_cur, grad_u, grad_d, dd_ip, d_ip, eps)
+   end subroutine
+
+
+   pure subroutine gl_eps(tan_ref, tan_cur, grad_u, grad_d, dd_ip, d_ip, eps)
+      !! Shell strain measures in Voigt order, from the definitions of section 9
+      !! with N,a = 0 (17.2):
+      !!    eps_ab = 1/2 (x,a . x,b - X,a . X,b)
+      !!    kap_ab = 1/2 (x,a . d,b + x,b . d,a)
+      !!    gam_a  = x,a . d - X,a . N
+      !! They are written in u,a and d - N, so that the initial values cancel
+      !! exactly instead of in floating point. For a flat element X,a . X,b is the
+      !! unit matrix and X,a . N is zero, which gives (17.11).
+      real(wp), intent(in) :: tan_ref(nDimSpace, nDimSurf), tan_cur(nDimSpace, nDimSurf)
+      real(wp), intent(in) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
+      real(wp), intent(in) :: dd_ip(nDimSpace), d_ip(nDimSpace)
+      real(wp), intent(out) :: eps(nEps)
+
+      eps(1) = dot_product(tan_ref(:, 1), grad_u(:, 1)) + 0.5_wp * dot_product(grad_u(:, 1), grad_u(:, 1))
+      eps(2) = dot_product(tan_ref(:, 2), grad_u(:, 2)) + 0.5_wp * dot_product(grad_u(:, 2), grad_u(:, 2))
+      eps(3) = dot_product(tan_ref(:, 1), grad_u(:, 2)) + dot_product(tan_ref(:, 2), grad_u(:, 1)) &
+             + dot_product(grad_u(:, 1), grad_u(:, 2))
+      eps(4) = dot_product(tan_cur(:, 1), grad_d(:, 1))
+      eps(5) = dot_product(tan_cur(:, 2), grad_d(:, 2))
+      eps(6) = dot_product(tan_cur(:, 1), grad_d(:, 2)) + dot_product(tan_cur(:, 2), grad_d(:, 1))
+      eps(7) = dot_product(tan_ref(:, 1), dd_ip) + dot_product(grad_u(:, 1), d_ip)
+      eps(8) = dot_product(tan_ref(:, 2), dd_ip) + dot_product(grad_u(:, 2), d_ip)
+   end subroutine
+
+   !=======================================================================
+   !  nodal rotations
+   !=======================================================================
+
+   pure subroutine update_rotations(du_glob, kinc, rbar)
+      !! R^{n+1} = exp(dphi) R^n for all nodes, on the offsets rbar = R - I, with
+      !! dphi = du_glob(4:6, node) in global components; (18.13) of the element
+      !! documentation. Every ROT_ORTHO_INTERVAL increments, also (18.14).
+      !!
+      !! The Rodrigues coefficients a = sin(t)/t and b = (1 - cos(t))/t**2 use the
+      !! half angle, since 1 - cos(t) loses digits for small t:
+      !!    sin(t)     = 2*sin(t/2)*cos(t/2)
+      !!    1 - cos(t) = 2*sin(t/2)**2
+      !! https://en.wikipedia.org/wiki/List_of_trigonometric_identities#Multiple-angle_and_half-angle_formulas
+      real(wp), intent(in) :: du_glob(nDofNode, nNodes)
+      integer, intent(in) :: kinc
+      real(wp), intent(inout) :: rbar(nDimSpace, nDimSpace, nNodes)
+      integer :: node, j
+      real(wp) :: px, py, pz, t2, half, sinc_half, a, b
+      real(wp) :: rx, ry, rz, cx, cy, cz
+
+      do node = 1, nNodes
+         px = du_glob(4, node)
+         py = du_glob(5, node)
+         pz = du_glob(6, node)
+         ! a = sin(t)/t and b = (1 - cos(t))/t**2, the latter without cancellation
+         t2 = px*px + py*py + pz*pz
+         if (t2 .lt. ROT_SERIES_LIMIT) then
+            a = 1.0_wp - t2/6.0_wp*(1.0_wp - t2/20.0_wp)
+            b = 0.5_wp*(1.0_wp - t2/12.0_wp*(1.0_wp - t2/30.0_wp))
+         else
+            half = 0.5_wp*sqrt(t2)
+            sinc_half = sin(half)/half
+            a = sinc_half*cos(half)
+            b = 0.5_wp*sinc_half*sinc_half
+         end if
+         ! Column by column: R(:, j) += a*(dphi x r) + b*(dphi x (dphi x r)),
+         ! with r = R(:, j)
+         do j = 1, nDimSpace
+            rx = rbar(1, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 1)
+            ry = rbar(2, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 2)
+            rz = rbar(3, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 3)
+            cx = py*rz - pz*ry
+            cy = pz*rx - px*rz
+            cz = px*ry - py*rx
+            rbar(1, j, node) = rbar(1, j, node) + (a*cx + b*(py*cz - pz*cy))
+            rbar(2, j, node) = rbar(2, j, node) + (a*cy + b*(pz*cx - px*cz))
+            rbar(3, j, node) = rbar(3, j, node) + (a*cz + b*(px*cy - py*cx))
+         end do
+         if (mod(kinc, ROT_ORTHO_INTERVAL) .eq. 0) call orthonormalize_rotation(rbar(:, :, node))
+      end do
+   end subroutine
+
+   pure subroutine orthonormalize_rotation(rbar)
+      !! Reduces the orthogonality error of R = I + rbar to second order, with
+      !! e = R^T R - I formed without cancellation; (18.14). Out of line, so that
+      !! its local array is only filled when it runs (see shell4_work_t).
+      real(wp), intent(inout) :: rbar(nDimSpace, nDimSpace)
+      real(wp) :: e(nDimSpace, nDimSpace)
+
+      e = rbar + transpose(rbar) + matmul(transpose(rbar), rbar)
+      rbar = rbar - 0.5_wp*(e + matmul(rbar, e))
+   end subroutine
+
+   !=======================================================================
+   !  lumped mass
+   !=======================================================================
+
+   !> Lumped mass of one node of the quad X of the given area, (18.10): m_trans
+   !> on each translation, m_rot on each rotation (drilling included).
+   pure subroutine lumped_nodal_mass(rho, thick, X, area, m_trans, m_rot)
+     real(wp), intent(in) :: rho, thick, X(nDimSpace, nNodes), area
+     real(wp), intent(out) :: m_trans, m_rot
+     m_trans = rho*thick*area/4.0_wp
+     m_rot   = rotary_scale(thick, X, area)*rho*area*thick**3/48.0_wp
+   end subroutine
+
+   !> Scaling factor of the rotary inertia, (18.10a), of the quad X of the given
+   !> nonzero area, with the characteristic length of (18.10b).
+   pure function rotary_scale(thick, X, area) result(r)
+     real(wp), intent(in) :: thick, X(nDimSpace, nNodes), area
+     real(wp) :: r
+     real(wp) :: g(nDimSpace, nDimSurf), len_char, q
+     call covariant_basis(X, g)
+     len_char = 0.5_wp*area/max(norm2(g(:, 1)), norm2(g(:, 2)))
+     q = ROT_SCALE_EPS*3.0_wp*(len_char/thick)**2
+     r = sqrt(sqrt(16.0_wp + q**4))
+   end function
+
+   !> Area of a quad from its diagonals, 0.5*|(X3 - X1) x (X4 - X2)|.
+   !> It equals 4*detJ at the centre point, and is zero only for a degenerate
+   !> quad: a diagonal of zero length, or parallel diagonals.
+   pure function quad_area(X) result(area)
+     real(wp), intent(in) :: X(nDimSpace, nNodes)
+     real(wp) :: area
+     real(wp) :: d1(nDimSpace), d2(nDimSpace), n(nDimSpace)
+     d1 = X(:, 3) - X(:, 1)
+     d2 = X(:, 4) - X(:, 2)
+     call cross_product(d1, d2, n)
+     area = 0.5_wp * norm2(n)
+   end function
+
+   !=======================================================================
+   !  vector helpers
+   !=======================================================================
+
+   pure subroutine cross_product(a, b, c)
+     real(wp), intent(in) :: a(3), b(3)
+     real(wp), intent(out) :: c(3)
+     c(1) = a(2)*b(3) - a(3)*b(2)
+     c(2) = a(3)*b(1) - a(1)*b(3)
+     c(3) = a(1)*b(2) - a(2)*b(1)
+   end
+
+   !> Covariant basis at the element centre, g(:, c) = sum_node dN1dxi(node, c)*x(:, node).
+   pure subroutine covariant_basis(x, g)
+     real(wp), intent(in) :: x(nDimSpace, nNodes)
+     real(wp), intent(out) :: g(nDimSpace, nDimSurf)
+     integer :: c, node
+     do c = 1, nDimSurf
+        g(:, c) = 0.0_wp
+        do node = 1, nNodes
+           g(:, c) = g(:, c) + dN1dxi(node, c) * x(:, node)
+        end do
+     end do
+   end subroutine
+
+   !> Components of the global vectors a(:, m) along the first n_out basis
+   !> vectors of frame, b(i, m) = frame(:, i) . a(:, m).
+   pure subroutine to_local(frame, a, b, n_out, n)
+     integer, intent(in) :: n_out, n
+     real(wp), intent(in) :: frame(nDimSpace, n_out), a(nDimSpace, n)
+     real(wp), intent(out) :: b(n_out, n)
+     integer :: i, m
+     do m = 1, n
+        do i = 1, n_out
+           b(i, m) = a(1, m)*frame(1, i) + a(2, m)*frame(2, i) + a(3, m)*frame(3, i)
+        end do
+     end do
+   end subroutine
+
+   !> Map any vector to unit length.
+   pure subroutine make_unit_vector(a, degenerate)
+     real(wp), intent(inout) :: a(:)
+     logical, intent(inout) :: degenerate
+     real(wp) :: s
+     s = sqrt(dot_product(a, a))
+     if (s .lt. 1.0e-14_wp) then
+        degenerate = .true.
+        return
+     endif
+     a = a / s
+   end
+
+   !> Compute right-handed orthonormal frame from two non-parallel vectors as
+   !>
+   !> e3 = (e1 x e2) / |e1 x e2|
+   !> e1 = e1 / |e1|
+   !> e2 = (e3 x e1) / |e3 x e1|
+   !>
+   !> Sets degenerate if e1 and e2 are (nearly) parallel or e1 is (nearly) zero.
+   !> For details see Eq. (9.208) in:
+   !>     Wiggers, P. (2008), Nonlinear finite element methods,
+   !>     ISBN: 978-3-540-71000-4 978-3-540-71001-1
+   pure subroutine make_orthonormal_frame(e1, e2, e3, degenerate)
+     real(wp), intent(inout) :: e1(3), e2(3)
+     real(wp), intent(out) :: e3(3)
+     logical, intent(inout) :: degenerate
+     call cross_product(e1, e2, e3)
+     call make_unit_vector(e3, degenerate)
+     call make_unit_vector(e1, degenerate)
+     call cross_product(e3, e1, e2)
+   end subroutine
+
+   !=======================================================================
+   !  state variable layout
+   !=======================================================================
+
+   subroutine ip_state_update(mat, svip, eps, dtime, sig)
+      !! Material call for one integration point; stores eps/sig resultants.
+      class(material_t), intent(in) :: mat
+      real(wp), intent(inout) :: svip(:)  !! this IP's block, size nsv_per_ip
+      real(wp), intent(in) :: eps(8), dtime
+      real(wp), intent(out) :: sig(8)
+      real(wp) :: svmat0(mat%nstatev)
+
+      svmat0 = svip(svMat:)
+      call mat%response(eps, svmat0, svip(svMat:), sig, dtime)
+      svip(svEps:svEps+nEps-1) = eps
+      svip(svSig:svSig+nSig-1) = sig
+   end subroutine
+
+   pure integer function nsv_per_ip(mat)
+      !! Values per integration point block.
+      class(material_t), intent(in) :: mat
+      nsv_per_ip = nSvarsCore + mat%nstatev
+   end function
+
+   pure integer function nsvars_required(mat)
+      !! Minimum VARIABLES= on *User Element for this material.
+      class(material_t), intent(in) :: mat
+      nsvars_required = nIP * nsv_per_ip(mat) + nSvarsRot
+   end function
+
+   !=======================================================================
+   !  linear algebra
+   !=======================================================================
+
+   subroutine ref_geometry(x_ref_loc, dNdx, detJ, degenerate)
+      !! Shape gradients w.r.t. the local reference coordinates and Jacobian
+      !! determinants at the nIP integration points: the 2x2 membrane/bending
+      !! points (ip = 1..nIP-1, as N4) and the reduced shear centre (ip = nIP).
+      real(wp), intent(in) :: x_ref_loc(nDimSurf, nNodes)
+      real(wp), intent(out) :: dNdx(nNodes, nDimSurf, nIP), detJ(nIP)
+      logical, intent(out) :: degenerate
+      integer :: ip
+      real(wp) :: dNdxi(nNodes, nDimSurf), J(nDimSurf, nDimSurf), invJ(nDimSurf, nDimSurf)
+
+      degenerate = .false.
+      do ip = 1, nIP
+         if (ip .lt. nIP) then
+            dNdxi = dN4dxi(:, :, ip)
+         else
+            dNdxi = dN1dxi
+         end if
+         J = matmul(x_ref_loc, dNdxi)
+         call inv_2d(J, invJ, detJ(ip))
+         if (detJ(ip) .le. 0.0_wp) then
+            degenerate = .true.
+            return
+         end if
+         dNdx(:, :, ip) = matmul(dNdxi, invJ)
+      end do
+   end subroutine
+
+   pure subroutine inv_2d(mat, inv, det)
+      real(wp), intent(in) :: mat(2, 2)
+      real(wp), intent(out) :: inv(2, 2), det
+      det = mat(1, 1) * mat(2, 2) - mat(1, 2) * mat(2, 1)
+      inv(1, 1) =  mat(2, 2)
+      inv(1, 2) = -mat(1, 2)
+      inv(2, 1) = -mat(2, 1)
+      inv(2, 2) =  mat(1, 1)
+      inv = inv / det
+   end subroutine
+end module

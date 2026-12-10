@@ -1,0 +1,324 @@
+#:include "materials_codegen.fypp"
+#:include "ad_config.fypp"
+#! Generalized strains of a shell section, and so the number of derivative
+#! directions the law needs. Kept in step with the Fortran parameter below.
+#:set N_EPS = 8
+#! Derivative order the resultants are taken at. One is enough for a
+#! gradient; two also carries the tangent, at nine times the lanes.
+#:set RESP_ORDER = getvar("AD_RESPONSE_ORDER", 1)
+#:set RESP = dual_name(RESP_ORDER, N_EPS)
+#:set HESS = dual_name(2, N_EPS)
+#:assert RESP in [t for t, _, _ in AD_TYPES]
+#:assert HESS in [t for t, _, _ in AD_TYPES]
+
+module material_pann_nd_gl_eps_to_nd_pot
+  !! A physics-augmented neural network shell section law.
+  !!
+  !! The weights are compiled in. fypp reads each PANN slot's exported tree
+  !! (a `model.json` next to one `.npy` per array) through
+  !! `materials_codegen._load_pann_params`, which also checks the model, and
+  !! writes one `load_slot_<n>` routine per slot below. Nothing is read from
+  !! disk at runtime.
+  !!
+  !! The law is the Fortran side of the training-time `HyperelasticPANN`
+  !! (ml-training/src/display_pann/models.py). Everything the net sees is
+  !! nondimensional, so the section potential is assembled in three steps,
+  !! and each of them has to match the training convention exactly:
+  !!
+  !!   1. nondimensionalize the strains, `eps_nd = eps_nd(eps, t)`;
+  !!   2. evaluate the normalized potential
+  !!        `pot_nd = nn(eps_nd) - nn(0) - eps_nd . grad nn(0)`,
+  !!      whose two correction terms make `pot_nd(0) = 0` and
+  !!      `grad pot_nd(0) = 0` -- an undeformed shell must store no energy
+  !!      and carry no resultants, which a raw net does neither of;
+  !!   3. restore the dimension, `pot = pot_nd * cs * t`, with `cs` the
+  !!      characteristic stiffness the training data was scaled by.
+  !!
+  !! The resultants follow as `sig = d pot / d eps` by differentiating that
+  !! whole chain, so the strain scaling of step 1 is carried into the
+  !! resultants by the chain rule rather than applied to them separately.
+  use material_base, only: wp, material_t
+  use nn_linear, only: linear_t
+  use nn_mlp, only: mlp_t
+  use nn_activation, only: act_from_name, ACT_LINEAR
+  use forward_ad, only: ad_seed, ad_value, ad_grad, ad_hess, &
+                        operator(-), operator(*), dot_product, &
+                        ${", ".join(T for T, _, _ in AD_TYPES)}$
+  use transform, only: ENCODE, nondimensionalize_gl_eps
+  implicit none
+
+  integer, parameter :: N_EPS = ${N_EPS}$
+
+  type, extends(material_t) :: pann_nd_gl_eps_to_nd_pot_shell_t
+    type(mlp_t) :: net
+      !! Nondimensionalized strain measures -> nondimensionalized potential.
+    real(wp) :: cs = 0.0_wp
+      !! Characteristic stiffness the training data was scaled by. Together
+      !! with the thickness it turns the net's nondimensional potential back
+      !! into an energy per unit area.
+    real(wp) :: emod = 0.0_wp, nu = 0.0_wp
+      !! Equivalent isotropic constants of the *initial* section stiffness,
+      !! recovered from the Hessian at zero strain once the weights are
+      !! loaded. They exist for the wave speed and the drilling penalty
+      !! only; the constitutive response never goes through them.
+    real(wp) :: nn_zero = 0.0_wp
+      !! The NN output at zero input. This value is required for energy
+      !! normalization.
+    real(wp) :: nn_zero_gradient(N_EPS) = 0.0_wp
+      !! The NN gradient at zero input. This value is required for stress
+      !! normalization.
+  contains
+    procedure, pass(self) :: load => load_pann_nd_gl_eps_to_nd_pot
+    procedure, pass(self) :: response => response_pann_nd_gl_eps_to_nd_pot
+    procedure, pass(self) :: wave_speed => cd_pann_nd_gl_eps_to_nd_pot
+#:for T, _, _ in AD_TYPES
+    procedure, pass(self) :: potential_${T}$
+#:endfor
+    generic :: potential => ${", ".join("potential_" + T for T, _, _ in AD_TYPES)}$
+  end type
+
+contains
+
+  subroutine load_pann_nd_gl_eps_to_nd_pot(self, slot, ok, msg)
+    !! Build this slot's compiled-in net (see `load_slot_<n>` below), then
+    !! measure what the response needs from it at zero strain.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(inout) :: self
+    integer, intent(in) :: slot
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    ok = .true.
+    msg = ''
+    select case (slot)
+#:for m in MATERIALS
+#:if m.kind == materials_codegen.MAT_PANN_ND_GL_EPS
+    case (${m.slot}$)
+      call load_slot_${m.slot}$(self, ok, msg)
+#:endif
+#:endfor
+    case default
+      ok = .false.
+      msg = 'PANN material has no compiled-in model for slot '//itoa(slot)
+    end select
+    if (.not. ok) return
+
+    self%nstatev = 0 ! no history
+    call init_normalization(self, ok, msg)
+  end subroutine
+
+#:for m in MATERIALS
+#:if m.kind == materials_codegen.MAT_PANN_ND_GL_EPS
+#:set p = m.params
+#:set n_layers = len(p['layers'])
+  subroutine load_slot_${m.slot}$(self, ok, msg)
+    !! Slot ${m.slot}$, written by fypp from the exported model. One affine
+    !! layer per hidden width plus the output layer. The stored activation
+    !! follows every layer but the last, which is linear: the net's output
+    !! is a potential rather than something to squash.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(inout) :: self
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    type(linear_t) :: layers(${n_layers}$)
+    integer :: act(${n_layers}$)
+    real(wp), allocatable :: w(:, :), b(:)
+
+    self%t = ${materials_codegen.f90_real(p['t'])}$
+    self%cs = ${materials_codegen.f90_real(p['cs'])}$
+    self%rho = ${materials_codegen.f90_real(p['rho'])}$
+
+    call act_from_name('${p['activation']}$', act(1), ok)
+    if (.not. ok) then
+      msg = "activation '${p['activation']}$' is not implemented"
+      return
+    end if
+    act(1:${n_layers - 1}$) = act(1)
+    act(${n_layers}$) = ACT_LINEAR
+
+#:for i, layer in enumerate(p['layers'], 1)
+    ! Layer ${i}$: ${layer.n_in}$ -> ${layer.n_out}$
+    allocate (w(${layer.n_out}$, ${layer.n_in}$))
+#:for r, row in enumerate(layer.w, 1)
+    w(${r}$, :) = [${materials_codegen.f90_reals(row)}$]
+#:endfor
+#:if layer.b is None
+    call layers(${i}$)%init(w, ok=ok, msg=msg)
+#:else
+    ! Explicit, not intrinsic, allocation (see nn_linear's linear_init).
+    allocate (b(${layer.n_out}$))
+    b(:) = [${materials_codegen.f90_reals(layer.b)}$]
+    call layers(${i}$)%init(w, b, ok, msg)
+#:endif
+    if (.not. ok) return
+    deallocate (w)
+#:if layer.b is not None
+    deallocate (b)
+#:endif
+
+#:endfor
+    call self%net%init(layers, act, ok, msg)
+  end subroutine
+
+#:endif
+#:endfor
+  subroutine init_normalization(self, ok, msg)
+    !! Evaluate the net and the potential at zero strain, once, and keep
+    !! what the response and the element need from that point.
+    !!
+    !! First the normalization terms of the potential, from the raw net:
+    !! subtracting `nn(0)` makes the undeformed state store no energy, and
+    !! subtracting `eps_nd . grad nn(0)` makes it carry no resultants. Both
+    !! are taken with respect to the *net's own* input, that is, the
+    !! nondimensional strain, which is what `potential` then subtracts them
+    !! against.
+    !!
+    !! Then the initial section stiffness `c0`, the Hessian of the finished
+    !! potential. The response never uses it, but the element asks a
+    !! material for a fixed section stiffness for its damping, a wave speed
+    !! and a representative shear modulus. For a net those are not
+    !! parameters to read off a file -- they are properties of the trained
+    !! potential, so they are measured here, and E, nu and gref are read off
+    !! `c0`.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(inout) :: self
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    real(wp) :: zero(N_EPS)
+    logical :: seeded
+
+    ! Second order for both evaluations: the second needs the Hessian, and
+    ! one type serves both.
+    type(${HESS}$) :: epsd(N_EPS), potd(1)
+
+    ok = .true.
+    msg = ''
+    zero = 0.0_wp
+
+    call ad_seed(epsd, zero, seeded)
+    if (.not. seeded) then
+      msg = 'the AD type has too few derivative directions for '// &
+            itoa(N_EPS)//' generalized strains'
+      ok = .false.
+      return
+    end if
+
+    call self%net%forward(epsd, potd)
+
+    self%nn_zero = ad_value(potd(1))
+    self%nn_zero_gradient = ad_grad(potd(1))
+
+    ! The Hessian of the dimensional potential: the chain rule through
+    ! `potential` carries the thickness scaling of the curvatures, so the
+    ! encoding is not repeated here.
+    call self%potential(epsd, potd(1))
+    self%c0 = ad_hess(potd(1))
+
+    if (.not. (self%c0(1, 1) > 0.0_wp)) then
+      msg = 'the initial membrane stiffness of the trained potential is '// &
+            'not positive; the model is not usable as a section law'
+      ok = .false.
+      return
+    end if
+
+    ! The membrane block, read as the plane-stress section of an isotropic
+    ! shell, the way material_linear builds one: c0(1,1) = E t / (1 - nu**2)
+    ! and c0(1,2) = nu c0(1,1).
+    self%nu = self%c0(1, 2)/self%c0(1, 1)
+    if (abs(self%nu) >= 1.0_wp) then
+      msg = 'the initial section stiffness implies |nu| >= 1, so no '// &
+            'equivalent isotropic wave speed exists for this model'
+      ok = .false.
+      return
+    end if
+
+    self%emod = self%c0(1, 1)*(1.0_wp - self%nu*self%nu)/self%t
+    self%gref = self%emod/(2.0_wp*(1.0_wp + self%nu))
+  end subroutine
+
+  subroutine response_pann_nd_gl_eps_to_nd_pot(self, eps, sv0, sv1, sig, dtime)
+    !! Section law: the resultants are the gradient of the potential, so
+    !! they come out of one differentiated evaluation of it rather than
+    !! from a second, separately trained map.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: self
+    real(wp), intent(in) :: eps(N_EPS), sv0(:), dtime
+    real(wp), intent(inout) :: sv1(:)
+    real(wp), intent(out) :: sig(N_EPS)
+
+    ! One seed direction per strain, so the eight resultants come out of a
+    ! single evaluation of the potential.
+    type(${RESP}$) :: epsd(N_EPS), potd
+
+    call ad_seed(epsd, eps)
+    call self%potential(epsd, potd)
+
+    sig = ad_grad(potd)
+  end subroutine
+
+#:for T, _, _ in AD_TYPES
+  subroutine potential_${T}$(self, eps, pot)
+    !! The section potential of the *dimensional* strains `eps`.
+    !!
+    !! Written on dual numbers because it is only ever wanted together with
+    !! its derivatives: the nondimensionalization and the normalization are
+    !! inside the differentiated expression, so the chain rule carries them
+    !! into the resultants and the tangent by itself. Which derivatives
+    !! those are is the caller's choice of type, not this routine's.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: self
+    type(${T}$), intent(in) :: eps(N_EPS)
+    type(${T}$), intent(out) :: pot
+
+    type(${T}$) :: eps_nd(N_EPS)
+    type(${T}$) :: pot_vec(1)
+
+    ! Nondimensionalize strain measures. Into its own array: the encoded
+    ! strains are needed below as well, and `eps` is an input.
+    call nondimensionalize_gl_eps(eps, eps_nd, self%t, mode=ENCODE)
+
+    ! Compute neural network-based potential
+    call self%net%forward(eps_nd, pot_vec)
+    pot = pot_vec(1)
+
+    ! Apply energy normalization
+    pot = pot - self%nn_zero
+
+    ! Apply stress normalization. Both this term and `nn_zero_gradient`
+    ! live in the nondimensional strain space, which is what makes the
+    ! correction exact: `pot` and its gradient are then zero at zero
+    ! strain, and the gradient stays zero after the chain rule of the
+    ! encoding above.
+    pot = pot - dot_product(self%nn_zero_gradient, eps_nd)
+
+    ! Restore the dimension. The net was trained on a potential divided by
+    ! the characteristic stiffness and by the thickness (see
+    ! `physics.nondimensionalize` on the training side), so the resultants
+    ! this differentiates to are energy per unit area per unit strain
+    ! again.
+    pot = (self%cs*self%t)*pot
+  end subroutine
+
+#:endfor
+
+  pure function cd_pann_nd_gl_eps_to_nd_pot(self) result(c)
+    !! Plane-stress dilatational wave speed, as used for dtimeStable.
+    !!
+    !! Taken from the equivalent isotropic constants of the initial section
+    !! stiffness (see `init_normalization`). It is the undeformed shell's
+    !! wave speed, so a model that stiffens under load would need a
+    !! smaller stable increment than this reports.
+    class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: self
+    real(wp) :: c
+
+    c = sqrt(self%emod/(self%rho*(1.0_wp - self%nu*self%nu)))
+  end function
+
+  ! --- helpers ----------------------------------------------------------
+
+  pure function itoa(i) result(s)
+    integer, intent(in) :: i
+    character(len=:), allocatable :: s
+    character(len=32) :: buf
+
+    write (buf, '(i0)') i
+    s = trim(buf)
+  end function
+end module

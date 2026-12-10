@@ -1,0 +1,201 @@
+"""Reads ``materials.json`` and exposes compile-time material data to fypp.
+
+Imported by fypp itself (``-m materials_codegen``, see ``FYPP_FLAGS`` in the
+``justfile`` and ``tools/fypp_preprocess.py``), not run standalone. Every ``.fypp`` template
+under ``src/material/`` reaches this module's data through ``${...}$``/
+``#:for`` expressions -- it owns no Fortran-shaped logic, only data and tiny
+formatting helpers, the same way ``tools/materials_codegen.py``'s prototype
+(``tools/preprocessor.py`` in the exploratory ``test-fypp`` project) did.
+
+``materials.json`` stays a manifest, structurally the same as the runtime
+``material.mat`` it replaces: ``slot``, ``kind``, and a path to another file
+holding that slot's actual parameters (kind-dependent schema). The only
+things that move are *when* that file is read (here, at fypp-expansion
+time, not by Fortran at Abaqus runtime) and its format (JSON).
+"""
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+# ROOT = Path(__file__).resolve().parent.parent
+# DEFAULT_MATERIALS_JSON = ROOT / "simulations" / "SemiCyl_VUEL" / "materials.json"
+# MATERIALS_JSON = Path(os.environ.get("MATERIALS_JSON", DEFAULT_MATERIALS_JSON))
+
+# The `kind` column values of materials.json. registry.fypp writes these into
+# its MAT_LINEAR / MAT_PANN_ND_GL_EPS parameters, so they are defined only here.
+MAT_LINEAR = 1
+MAT_PANN_ND_GL_EPS = 2
+
+
+def _load_linear_params(path):
+    data = json.loads(path.read_text())
+    return {k: data[k] for k in ("emod", "nu", "rho", "t", "kappas")}
+
+
+PANN_TYPE = "ml_nd_gl_eps_to_nd_pot"
+# The branch of the exported tree holding the net: `<PANN_NET_BRANCH>/layers/
+# <i>/weight` and `.../bias`. Named outright rather than searched for, so a
+# tree that grows a second net cannot quietly change which one is compiled in.
+PANN_NET_BRANCH = (
+    "model/modules/ml_nd_gl_eps_to_nd_pot_nd_gl_eps_to_nd_pot/wrapped"
+)
+PANN_N_EPS = 8
+# The activation names nn_activation's act_from_name accepts.
+PANN_ACTIVATIONS = {"linear", "identity", "none", "softplus", "squareplus"}
+
+
+class Layer:
+    """One affine layer, `w` already in Fortran's (n_out, n_in) layout."""
+
+    def __init__(self, w, b):
+        self.w = w
+        self.b = b
+
+    @property
+    def n_out(self):
+        return self.w.shape[0]
+
+    @property
+    def n_in(self):
+        return self.w.shape[1]
+
+
+def _load_pann_params(path):
+    """Read a PANN tree: `path` is its `model.json`, the `.npy` files sit
+    beside it. Everything the Fortran side used to check at load time is
+    checked here instead, so a bad model fails the build, not the job.
+    """
+    data = json.loads(path.read_text())
+    config = data["config"]
+    arch = config["architecture"]
+
+    def fail(what):
+        raise ValueError(f"{path}: {what}")
+
+    if arch["type"] != PANN_TYPE:
+        fail(f"architecture type is {arch['type']!r}, expected {PANN_TYPE!r}")
+    for key in ("h", "rho"):
+        if key not in config:
+            fail(f"config has no {key!r}")
+        if not config[key] > 0:
+            fail(f"config {key!r} must be positive")
+    if arch["activation"].lower() not in PANN_ACTIVATIONS:
+        fail(f"activation {arch['activation']!r} is not implemented")
+
+    # Leaf path -> .npy file, the path spelled the way PANN_NET_BRANCH is.
+    leaves = {
+        "/".join(str(p["v"]) for p in leaf["path"]): leaf["value"]
+        for leaf in data["arrays"]["leaves"]
+    }
+
+    def load(name):
+        a = np.load(path.parent / leaves[name], allow_pickle=False)
+        a = np.asarray(a, dtype=np.float64)
+        if not np.all(np.isfinite(a)):
+            fail(f"{name} holds non-finite values")
+        return a
+
+    width_sizes = arch["width_sizes"]
+    layers = []
+    for i in range(len(width_sizes) + 1):
+        wname = f"{PANN_NET_BRANCH}/layers/{i}/weight"
+        bname = f"{PANN_NET_BRANCH}/layers/{i}/bias"
+        if wname not in leaves:
+            fail(f"no array {wname}")
+        # The export stores kernels as (n_in, n_out); linear_t wants
+        # (n_out, n_in). A square layer would not reveal a wrong transpose.
+        w = load(wname).T
+        b = load(bname) if bname in leaves else None
+        if w.ndim != 2:
+            fail(f"{wname} is not a matrix")
+        if b is not None and b.shape != (w.shape[0],):
+            fail(f"{bname} has shape {b.shape}, expected ({w.shape[0]},)")
+        layers.append(Layer(w, b))
+
+    n_outs = [layer.n_out for layer in layers]
+    if n_outs[:-1] != width_sizes:
+        fail(f"layer widths {n_outs[:-1]} disagree with width_sizes {width_sizes}")
+    for i in range(1, len(layers)):
+        if layers[i].n_in != layers[i - 1].n_out:
+            fail(f"layer {i} takes {layers[i].n_in} inputs, "
+                 f"layer {i - 1} returns {layers[i - 1].n_out}")
+    if layers[0].n_in != PANN_N_EPS:
+        fail(f"the net takes {layers[0].n_in} inputs, expected {PANN_N_EPS}")
+    if layers[-1].n_out != 1:
+        fail(f"the net returns {layers[-1].n_out} values, a potential is a scalar")
+
+    return {
+        "t": config["h"],
+        "cs": config["cs"],
+        "rho": config["rho"],
+        "activation": arch["activation"],
+        "layers": layers,
+    }
+
+
+# One loader per compiled-in kind.
+PARAM_LOADERS = {
+    MAT_LINEAR: _load_linear_params,
+    MAT_PANN_ND_GL_EPS: _load_pann_params,
+}
+
+SUPPORTED_KINDS = set(PARAM_LOADERS)
+
+
+class Material:
+    def __init__(self, slot, kind, params):
+        self.slot = slot
+        self.kind = kind
+        self.params = params
+
+
+def load_materials(materials_json: str) -> list[Material]:
+    materials_json = Path(materials_json).resolve()
+    manifest_dir = materials_json.parent
+    data = json.loads(materials_json.read_text())
+
+    materials = []
+    seen_slots = set()
+    for row in data["materials"]:
+        slot, kind, fname = row["slot"], row["kind"], row["file"]
+        if slot in seen_slots:
+            raise ValueError(f"{materials_json}: slot {slot} listed twice")
+        seen_slots.add(slot)
+        if kind not in SUPPORTED_KINDS:
+            raise ValueError(
+                f"{materials_json}: slot {slot} requests kind {kind}, which "
+                f"is not compiled in (SUPPORTED_KINDS={sorted(SUPPORTED_KINDS)})"
+            )
+        params = PARAM_LOADERS[kind](manifest_dir / fname)
+        materials.append(Material(slot, kind, params))
+
+    materials.sort(key=lambda m: m.slot)
+    return materials
+
+def n_slots(materials: list[Material]) -> int:
+    return max((m.slot for m in materials),default= 0)
+
+
+# MATERIALS = _load()
+# N_SLOTS = max((m.slot for m in MATERIALS), default=0)
+
+
+def f90_real(value, kind="wp"):
+    """Format a JSON number as a `_wp`-suffixed Fortran real literal.
+
+    Never emit `_real32`/`_real64`: fypp runs before Abaqus's precision
+    (kinds.f90 -> vaba_param.inc) is known, so the kind suffix must stay
+    `wp` for the same generated source to compile correctly against either
+    an explicitU or explicitU-D Abaqus/Explicit build.
+    """
+    return f"{float(value):.17e}_{kind}"
+
+
+def f90_reals(values, kind="wp"):
+    """Format a 1-D sequence as the body of a Fortran array constructor.
+
+    Joined with ", " so fypp's line folding has a space to break at.
+    """
+    return ", ".join(f90_real(v, kind) for v in values)

@@ -1,0 +1,33 @@
+[project]
+name = "shell-vuel"
+dynamic = ["version"]
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fypp>=3.2",
+    "numpy>=2.5.3",
+]
+
+[dependency-groups]
+notebooks = [
+    "marimo>=0.25.2",
+    "polars>=2.1.0",
+    "jupyterlab>=4.6.3",
+    "pyvista[jupyter]>=0.49.0",
+]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { root = ".." }
+
+# shell_vuel has no importable package: the wheel carries metadata only.
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]

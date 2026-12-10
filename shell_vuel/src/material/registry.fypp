@@ -1,0 +1,132 @@
+#:include "materials_codegen.fypp"
+#:set N_SLOTS = materials_codegen.n_slots(MATERIALS)
+
+module material_registry
+  use material_base
+  use material_linear
+  use material_pann_nd_gl_eps_to_nd_pot, only: pann_nd_gl_eps_to_nd_pot_shell_t
+  use abaqus_errors, only: fatal, warn
+  implicit none
+  private
+  public :: materials_init, material_get, material_max_nstatev, &
+            MAT_LINEAR, MAT_PANN_ND_GL_EPS
+  public :: slot_t, slot_lookup
+
+  ! The `kind` column of materials.json. These numbers are written into job
+  ! directories, so an existing one keeps its value and a new model takes
+  ! the next free one. Defined in materials_codegen.py, the one place that
+  ! reads that column.
+  integer, parameter :: MAT_LINEAR = ${materials_codegen.MAT_LINEAR}$
+  integer, parameter :: MAT_PANN_ND_GL_EPS = ${materials_codegen.MAT_PANN_ND_GL_EPS}$
+
+  type :: slot_t
+    !! A container holding a material model
+    class(material_t), allocatable :: p
+  end type
+
+  ! `target` is what lets material_get hand out a pointer to lib(slot)%p:
+  ! an allocatable component is not a valid pointer target on its own.
+  type(slot_t), allocatable, save, target :: lib(:)
+  ! Keyword `save` ensures persistance, even if the module goes out of scope.
+  logical, save :: ready = .false.
+
+contains
+
+  subroutine make(kindid, m, ok, msg)
+    !! Allocate `m` to the concrete type selected by `kindid`.
+    integer, intent(in) :: kindid
+    class(material_t), allocatable, intent(out) :: m
+    logical, intent(out) :: ok
+    ! Deferred-length, like load()'s msg: a fixed-length dummy would be sized by
+    ! the caller's already-assigned msg (length 0) and silently truncate.
+    character(len=:), allocatable, intent(out) :: msg
+    character(len=32) :: s
+
+    ok = .true. ; msg = ''
+    select case (kindid)
+    case (MAT_LINEAR) ; allocate(linear_shell_t :: m)
+    case (MAT_PANN_ND_GL_EPS) ; allocate(pann_nd_gl_eps_to_nd_pot_shell_t :: m)
+    case default
+      write(s, '(i0)') kindid
+      ok = .false.
+      msg = 'unknown material kind '//trim(s)//' or not compiled in'
+    end select
+  end subroutine
+
+  subroutine materials_init()
+    !! Build the process-wide material library from parameters fypp baked in
+    !! at build time from materials.json. Any problem here is fatal for the
+    !! same reason it always was: running the analysis with the wrong
+    !! section stiffness is worse than not running it at all.
+    character(len=:), allocatable :: msg
+    logical :: ok
+
+    if (ready) return
+
+    allocate(lib(${N_SLOTS}$))
+
+#:for m in MATERIALS
+    call make(${m.kind}$, lib(${m.slot}$)%p, ok, msg)
+    if (.not. ok) then ; call fatal(trim(msg)) ; return ; end if
+    lib(${m.slot}$)%p%kind = ${m.kind}$
+    lib(${m.slot}$)%p%slot = ${m.slot}$
+    call lib(${m.slot}$)%p%load(${m.slot}$, ok, msg)
+    if (.not. ok) then ; call fatal(trim(msg)) ; return ; end if
+#:endfor
+    ready = .true.
+  end subroutine
+
+  subroutine slot_lookup(slots, slot, p, ok, msg)
+    !! Bounds-checked access to a parsed library. `p` points into `slots`
+    !! itself, so the caller sees one shared material per slot rather than a
+    !! copy -- which is why `slots` must be a TARGET.
+    type(slot_t), target, intent(in) :: slots(:)
+    integer, intent(in) :: slot
+    class(material_t), pointer, intent(out) :: p
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: msg
+    character(len=32) :: s
+
+    p => null() ; ok = .false. ; msg = ''
+    if (slot < 1 .or. slot > size(slots)) then
+      write(s, '(i0)') slot
+      msg = 'material slot '//trim(s)//' out of range' ; return
+    end if
+    if (.not. allocated(slots(slot)%p)) then
+      write(s, '(i0)') slot
+      msg = 'material slot '//trim(s)//' is empty' ; return
+    end if
+    p => slots(slot)%p
+    ok = .true.
+  end subroutine
+
+  function material_get(slot) result(p)
+    integer, intent(in) :: slot
+    class(material_t), pointer :: p
+    character(len=256) :: msg
+    logical :: ok
+
+    p => null()
+    ! Normally VEXTERNALDB has already done this, single-threaded, at
+    ! j_int_StartAnalysis. The Abaqus/Explicit *packager* is a separate
+    ! executable that calls VUEL for the element mass matrix but never calls
+    ! VEXTERNALDB, so it arrives here with an empty library; initialising on
+    ! demand is what lets the same element serve both. materials_init is a
+    ! no-op once ready, so the analysis still pays for it exactly once, before
+    ! any element is threaded.
+    if (.not. ready) call materials_init()
+    call slot_lookup(lib, slot, p, ok, msg)
+    if (.not. ok) call fatal(trim(msg))
+  end function
+
+  pure integer function material_max_nstatev() result(n)
+    !! Largest nstatev of the loaded materials.
+    integer :: i
+
+    n = 0
+    if (.not. allocated(lib)) return
+    do i = 1, size(lib)
+      if (allocated(lib(i)%p)) n = max(n, lib(i)%p%nstatev)
+    end do
+  end function
+end module

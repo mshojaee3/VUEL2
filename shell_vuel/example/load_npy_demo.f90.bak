@@ -1,0 +1,15 @@
+program load_npy_demo
+  use stdlib_io_npy, only: load_npy
+  implicit none
+  integer, parameter :: dp = selected_real_kind(15)
+  real(dp), allocatable :: array(:, :, :)
+  integer :: ios
+  character(len=:), allocatable :: msg
+
+  call load_npy("example/assets/array.npy", array, iostat=ios, iomsg=msg)
+  if (ios /= 0) then
+    print *, ios, trim(msg)
+  end if
+
+  print '(*(g0,1x))', "shape:", shape(array)
+end program

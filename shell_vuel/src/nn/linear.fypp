@@ -1,0 +1,161 @@
+#:include "ad_config.fypp"
+module nn_linear
+  !! A single affine layer, `y = W x + b`.
+  !!
+  !! Affine only, deliberately: the activation lives in `nn_mlp`, so one
+  !! layer type serves both the hidden layers and a linear output layer, and
+  !! the weights of a saved model map onto it one-for-one.
+  !!
+  !! The layer is evaluated for every value type a forward pass can carry:
+  !! `real(wp)` for inference, and one dual type per derivative order for
+  !! the AD the PANN models differentiate through. The parameters stay
+  !! `real(wp)` throughout -- only the signal is dual, and which type it is
+  !! is decided by the caller's declaration.
+  !!
+  !! One body serves all of them, because none of the arithmetic is written
+  !! here: the whole map goes to `affine`, whose specific for the signal
+  !! type knows how that type is laid out and how the matvec has to be
+  !! blocked to vectorise. Nothing in this module counts derivative
+  !! components or touches one.
+  !!
+  !! `backward`, the transpose map `W^T gy` of a backward sweep, works the
+  !! same way, through `linmap` on the stored transpose `wt`, and is
+  !! generated for the same types.
+  use kinds, only: wp
+  use forward_ad, only: affine, linmap,${", ".join(T for T, _, _ in AD_TYPES)}$
+  implicit none
+  private
+  public :: linear_t
+
+  type :: linear_t
+    !! The weights and biases of one affine layer.
+    integer :: n_in = 0
+    integer :: n_out = 0
+    real(wp), allocatable :: w(:, :)
+      !! `(n_out, n_in)`, the shape the maths reads in `y = W x`.
+      !!
+      !! An exported kernel is `(n_in, n_out)` in NumPy, so whether a loader
+      !! has to transpose depends on how the `.npy` was written: a C-ordered
+      !! file (`fortran_order: False`, which is what the exporter produces)
+      !! is read by stdlib straight into a Fortran array of reversed shape
+      !! and lands here already correct, while a Fortran-ordered one arrives
+      !! transposed and has to be turned round at load time.
+    real(wp), allocatable :: wt(:, :)
+      !! `(n_in, n_out)`, `transpose(w)`, filled by `init`, for `backward`:
+      !! `linmap` on its columns vectorises like `W x`, where a dot product
+      !! per column of `w` does not, under `/fp:precise`.
+    real(wp), allocatable :: b(:)
+      !! `(n_out)`. Always allocated; a layer saved without a bias gets
+      !! zeros, so the forward pass needs no bias/no-bias branch.
+  contains
+    procedure, pass(self) :: init => linear_init
+#:for SFX, _ in ALL_TYPES
+    procedure, pass(self) :: forward_${SFX}$ => linear_forward_${SFX}$
+#:endfor
+    generic :: forward => ${", ".join("forward_" + S for S, _ in ALL_TYPES)}$
+#:for SFX, _ in ALL_TYPES
+    procedure, pass(self) :: backward_${SFX}$ => linear_backward_${SFX}$
+#:endfor
+    generic :: backward => ${", ".join("backward_" + S for S, _ in ALL_TYPES)}$
+    !TODO: Add generic methods for the linear layers with scalar outputs.
+    ! They could be implemented such that internally they simply call one of
+    ! the vector valued linear_forward implementations, but only return the
+    ! out(1) compoent of the output vector.
+  end type
+
+contains
+
+  subroutine linear_init(self, w, b, ok, msg)
+    !! Build a layer from a weight matrix and an optional bias, taking the
+    !! shapes from the arrays themselves. `b` absent means a bias-free
+    !! layer, which is stored as zeros. On failure the layer is left
+    !! unallocated with `n_in = n_out = 0`.
+    class(linear_t), intent(out) :: self
+    real(wp), intent(in) :: w(:, :)
+    real(wp), intent(in), optional :: b(:)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    ok = .false.
+    msg = ''
+
+    if (size(w, 1) < 1 .or. size(w, 2) < 1) then
+      msg = 'linear layer: weight matrix is empty, shape ('// &
+            str(size(w, 1))//','//str(size(w, 2))//')'
+      return
+    end if
+
+    if (present(b)) then
+      ! The shape check that catches a transposed kernel: a square layer
+      ! slips through, every other one is caught here rather than by a
+      ! wrong stress twenty increments into the analysis.
+      if (size(b) /= size(w, 1)) then
+        msg = 'linear layer: bias has '//str(size(b))// &
+              ' entries but the weight matrix has '//str(size(w, 1))// &
+              ' rows; is the kernel transposed?'
+        return
+      end if
+    end if
+
+    self%n_out = size(w, 1)
+    self%n_in = size(w, 2)
+    ! Explicit, not intrinsic, allocation: ifort implements the intrinsic form
+    ! via for_realloc_lhs, which Abaqus's Fortran runtime does not export.
+    !   intrinsic: self%w = w
+    !   explicit:  allocate (self%w(n, m)); self%w(:, :) = w
+    allocate (self%w(self%n_out, self%n_in))
+    self%w(:, :) = w
+    allocate (self%wt(self%n_in, self%n_out))
+    self%wt(:, :) = transpose(w)
+    allocate (self%b(self%n_out))
+    if (present(b)) then
+      self%b(:) = b
+    else
+      self%b = 0.0_wp
+    end if
+
+    ok = .true.
+  end subroutine
+
+#:for SFX, TSPEC in ALL_TYPES
+  pure subroutine linear_forward_${SFX}$(self, x, y)
+    !! `y(1:n_out) = W x(1:n_in) + b`, ${TSPEC}$ signal.
+    !!
+    !! Slices, so this defines `y(1:n_out)` and nothing beyond it, and reads
+    !! only `x(1:n_in)`, for a caller working out of an oversized buffer.
+    class(linear_t), intent(in) :: self
+    ${TSPEC}$, intent(in) :: x(:)
+    ${TSPEC}$, intent(out) :: y(:)
+
+    call affine(self%w, self%b, x(1:self%n_in), y(1:self%n_out))
+  end subroutine
+
+#:endfor
+#:for SFX, TSPEC in ALL_TYPES
+  pure subroutine linear_backward_${SFX}$(self, gy, gx)
+    !! Backpropagation through the layer, `gx(1:n_in) = W^T gy(1:n_out)`: if
+    !! `gy` is d s / d y for some scalar s, `gx` is d s / d x. The bias does
+    !! not enter. ${TSPEC}$ signal.
+    !!
+    !! Slices like `forward`: reads only `gy(1:n_out)` and defines only
+    !! `gx(1:n_in)`.
+    class(linear_t), intent(in) :: self
+    ${TSPEC}$, intent(in) :: gy(:)
+    ${TSPEC}$, intent(out) :: gx(:)
+
+    call linmap(self%wt, gy(1:self%n_out), gx(1:self%n_in))
+  end subroutine
+
+#:endfor
+
+  pure function str(i) result(s)
+    !! Integer to its shortest decimal form, for the messages above.
+    integer, intent(in) :: i
+    character(len=:), allocatable :: s
+    character(len=32) :: buf
+
+    write (buf, '(i0)') i
+    s = trim(buf)
+  end function
+
+end module

@@ -1,0 +1,79 @@
+# Abaqus job output
+# Everything a solver run drops next to the .inp. The .inp itself is source
+# and is deliberately NOT ignored.
+*.odb
+# VTK series written by abaqus_python/odb_to_vtu.py
+*.pvd
+*_vtu/
+*.dat
+*.msg
+*.sta
+*.prt
+*.res
+*.mdl
+*.stt
+*.sel
+*.abq
+*.pac
+*.cid
+*.fil
+*.ipm
+*.ods
+*.par
+*.pes
+*.pmg
+*.sim
+*.simlog
+*.lck
+*.023
+*.SMABulk
+*.SMAFocus
+*.SMAManifest
+
+# Driver script regenerated for every job
+*.com
+
+# CAE / Python replay and recover files
+abaqus.rpy
+abaqus.rpy.*
+abaqus.rec
+*.rpy
+*.rpy.*
+*.rec
+abaqus_acis.log
+ABQcae*.dmp
+
+# Restart and scratch
+*_restart.*
+explicit_dp.env
+# Fortran unit files a run leaves behind next to the .inp
+fort.*
+
+# User-subroutine build products
+*.obj
+*.o
+*.mod
+*.smod
+*.dll
+*.lib
+*.exp
+*.pdb
+standardU.*
+explicitU*.*
+libstandardU.*
+libexplicitU*.*
+
+# fpm
+build/
+
+# fypp output (tools/fypp_preprocess.py); removed by `just clean`
+src/_generated/
+
+# Scratch files written by the unit tests
+test-scratch/
+
+# Python 2 (Abaqus Python) writes its bytecode next to the module
+*.pyc
+
+# Jupyter autosave copies
+.ipynb_checkpoints/

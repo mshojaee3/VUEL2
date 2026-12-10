@@ -1,0 +1,7 @@
+# https://just.systems
+set windows-shell := ["cmd.exe", "/c"]
+
+[doc("Start Abaqus/CAE with `args` (e.g. script=run.py).")]
+abq-cae *args:
+    @echo Run Abaqus 2019x CAE: {{ args }}
+    abq2019 cae {{ args }}

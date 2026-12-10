@@ -1,0 +1,486 @@
+module io_tree
+  !! Reader for the *tree* format: a `model.json` manifest next to one
+  !! `.npy` file per array.
+  !!
+  !! The format is a flattened parameter tree, as an exporter writes one out
+  !! leaf at a time. The json names every leaf and says which file holds it:
+  !!
+  !!     {"path": [{"__key__": "attr", "v": "model"},
+  !!               {"__key__": "dict", "v": "..._norm_..."},
+  !!               {"__key__": "attr", "v": "layers"},
+  !!               {"__key__": "seq",  "v": 0},
+  !!               {"__key__": "attr", "v": "weight"}],
+  !!      "value": "2.npy"}
+  !!
+  !! and carries a `config` block alongside, which is the model's own
+  !! description of itself -- thickness, wave speed, architecture.
+  !!
+  !! This module reads the format and nothing more. The arrays in a tree are
+  !! not all of one kind -- a PANN export holds normalizer statistics next
+  !! to the weights and biases of its net -- so it takes no view of what any
+  !! leaf means. Each `path` flattens to one '/'-joined name, and a caller
+  !! asks for what it wants by that name:
+  !!
+  !!     model/modules/<module>/layers/0/weight
+  !!     model/modules/ana_nd_dg_sig_normalizer/_std
+  !!
+  !! Reading leaves by name rather than by file number is what lets the
+  !! exporter renumber or reorder its files without breaking a loader.
+  !! Ascribing meaning to the names belongs above this module: the net
+  !! builder knows about `layers/<i>/weight`, a material knows about its
+  !! normalizers.
+  !!
+  !! A second format -- safetensors, say -- belongs beside this file as its
+  !! own reader rather than as a branch inside it. Should more than one ever
+  !! be in use at once, the thing to factor out is an abstract reader with
+  !! `has_array` and `load_array` deferred, in the way `material_base` does
+  !! it for section laws.
+  !!
+  !! One instance owns an open json document, so it is meant to live inside
+  !! a load routine and be closed there -- it is not a value to copy about.
+  use, intrinsic :: iso_fortran_env, only: real32, real64
+  use kinds, only: wp
+  use json_module, only: json_file, json_core, json_value
+  use stdlib_io_npy, only: load_npy
+  implicit none
+  private
+  public :: tree_t
+
+  integer, parameter :: MAX_LISTED = 6
+    !! How many leaf names a "no such array" message offers before it gives
+    !! up and just says how many there are.
+
+  type :: string_t
+    !! Fortran has no array of deferred-length strings; this is the usual
+    !! way round it.
+    character(len=:), allocatable :: s
+  end type
+
+  type :: tree_t
+    !! One opened tree: its config block and its table of leaves.
+    private
+    character(len=:), allocatable :: path
+      !! The json itself, kept for error messages.
+    character(len=:), allocatable :: dir
+      !! Directory the `.npy` files sit in, taken from `path`. The Abaqus
+      !! job runs from a scratch directory, so a tree is addressed relative
+      !! to its own json rather than to the working directory.
+    type(json_file) :: json
+    logical :: is_open = .false.
+    type(string_t), allocatable :: name(:)
+    type(string_t), allocatable :: file(:)
+  contains
+    procedure, pass(self) :: open => tree_open
+    procedure, pass(self) :: close => tree_close
+
+    ! config block
+    procedure, pass(self), private :: get_real_, get_int_, get_str_, get_int_vec_
+    generic :: get => get_real_, get_int_, get_str_, get_int_vec_
+
+    ! leaves
+    procedure, pass(self) :: n_arrays => tree_n_arrays
+    procedure, pass(self) :: array_name => tree_array_name
+    procedure, pass(self) :: has_array => tree_has_array
+    procedure, pass(self), private :: load_1d_, load_2d_
+    generic :: load_array => load_1d_, load_2d_
+  end type
+
+contains
+
+  subroutine tree_open(self, path, ok, msg)
+    !! Parse the manifest and flatten its leaf table. The document stays
+    !! open afterwards for `get`; call `close` when done with it.
+    class(tree_t), intent(out) :: self
+    character(len=*), intent(in) :: path
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    type(json_core) :: core
+    type(json_value), pointer :: leaves, leaf, steps, step
+    character(len=:), allocatable :: err, fname, kind, v, joined
+    integer :: i, j, n, m, iv
+    logical :: found
+
+    ok = .false.
+    msg = ''
+    self%path = path
+    self%dir = dirname(path)
+
+    ! '/' rather than json-fortran's default '.', so that a config key is
+    ! spelled the same way as a flattened leaf name.
+    call self%json%initialize(path_separator='/')
+    call self%json%load(filename=path)
+    call self%json%check_for_errors(status_ok=found, error_msg=err)
+    if (.not. found) then
+      msg = 'cannot read '//path//': '//err
+      call self%json%destroy()
+      return
+    end if
+    self%is_open = .true.
+
+    ! A tree with no leaf table is legal -- it just has no arrays, and
+    ! every load_array on it will say so by name.
+    allocate (self%name(0), self%file(0))
+    call self%json%get('arrays/leaves', leaves, found)
+    if (.not. found) then
+      ok = .true.
+      return
+    end if
+
+    n = core%count(leaves)
+    deallocate (self%name, self%file)
+    allocate (self%name(n), self%file(n))
+
+    do i = 1, n
+      call core%get_child(leaves, i, leaf, found)
+      if (.not. found) then
+        msg = leaf_err(path, i, 'is missing')
+        return
+      end if
+
+      call core%get(leaf, 'value', fname, found)
+      if (.not. found) then
+        msg = leaf_err(path, i, "has no 'value' naming its .npy file")
+        return
+      end if
+      self%file(i)%s = fname
+
+      call core%get_child(leaf, 'path', steps, found)
+      if (.not. found) then
+        msg = leaf_err(path, i, "has no 'path'")
+        return
+      end if
+
+      ! Flatten the steps into one name. The step kind only says how to
+      ! read `v`; an attribute, a dict key and a sequence index all become
+      ! one component of the joined name.
+      joined = ''
+      m = core%count(steps)
+      do j = 1, m
+        call core%get_child(steps, j, step, found)
+        if (.not. found) then
+          msg = leaf_err(path, i, 'has a missing path step')
+          return
+        end if
+
+        call core%get(step, '__key__', kind, found)
+        if (.not. found) kind = 'attr'
+
+        if (kind == 'seq') then
+          call core%get(step, 'v', iv, found)
+          if (found) v = itoa(iv)
+        else
+          call core%get(step, 'v', v, found)
+        end if
+        if (.not. found) then
+          msg = leaf_err(path, i, "has a path step with no readable 'v'")
+          return
+        end if
+
+        if (j > 1) joined = joined//'/'
+        joined = joined//v
+      end do
+
+      self%name(i)%s = joined
+    end do
+
+    ok = .true.
+  end subroutine
+
+  subroutine tree_close(self)
+    !! Release the parsed document. The leaf table stays readable.
+    class(tree_t), intent(inout) :: self
+
+    if (self%is_open) call self%json%destroy()
+    self%is_open = .false.
+  end subroutine
+
+  ! --- config block -----------------------------------------------------
+  !
+  ! Four thin wrappers over json-fortran, all in the (ok, msg) convention
+  ! the rest of the project reports failures in, so a material's load
+  ! routine reads the same whether it is asking for a namelist or a tree.
+  ! A missing key is an ordinary false, not an exception: which keys are
+  ! required is the caller's business.
+
+  subroutine get_real_(self, key, value, ok, msg)
+    class(tree_t), intent(inout) :: self
+    character(len=*), intent(in) :: key
+    real(wp), intent(out) :: value
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    value = 0.0_wp
+    call self%json%get(key, value, ok)
+    msg = key_err(self, key, ok)
+  end subroutine
+
+  subroutine get_int_(self, key, value, ok, msg)
+    class(tree_t), intent(inout) :: self
+    character(len=*), intent(in) :: key
+    integer, intent(out) :: value
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    value = 0
+    call self%json%get(key, value, ok)
+    msg = key_err(self, key, ok)
+  end subroutine
+
+  subroutine get_str_(self, key, value, ok, msg)
+    class(tree_t), intent(inout) :: self
+    character(len=*), intent(in) :: key
+    character(len=:), allocatable, intent(out) :: value
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    call self%json%get(key, value, ok)
+    if (.not. allocated(value)) value = ''
+    msg = key_err(self, key, ok)
+  end subroutine
+
+  subroutine get_int_vec_(self, key, value, ok, msg)
+    class(tree_t), intent(inout) :: self
+    character(len=*), intent(in) :: key
+    integer, allocatable, intent(out) :: value(:)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    call self%json%get(key, value, ok)
+    if (.not. allocated(value)) allocate (value(0))
+    msg = key_err(self, key, ok)
+  end subroutine
+
+  ! --- leaves -----------------------------------------------------------
+
+  pure function tree_n_arrays(self) result(n)
+    !! How many arrays the tree holds.
+    class(tree_t), intent(in) :: self
+    integer :: n
+
+    n = 0
+    if (allocated(self%name)) n = size(self%name)
+  end function
+
+  pure function tree_array_name(self, i) result(name)
+    !! The flattened name of leaf `i`, for callers that want to discover
+    !! what is in a tree rather than ask for something by name.
+    class(tree_t), intent(in) :: self
+    integer, intent(in) :: i
+    character(len=:), allocatable :: name
+
+    name = ''
+    if (.not. allocated(self%name)) return
+    if (i < 1 .or. i > size(self%name)) return
+    name = self%name(i)%s
+  end function
+
+  pure function tree_has_array(self, name) result(found)
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: name
+    logical :: found
+
+    found = index_of(self, name) > 0
+  end function
+
+  subroutine load_1d_(self, name, a, ok, msg)
+    !! Load the rank-1 array called `name`.
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: name
+    real(wp), allocatable, intent(out) :: a(:)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    character(len=:), allocatable :: file, err
+    integer :: ios
+
+    call resolve(self, name, file, ok, msg)
+    if (.not. ok) return
+
+    call load_npy(file, a, iostat=ios, iomsg=err)
+    if (ios /= 0) call load_1d_other_precision_(file, a, ios, err)
+    ok = ios == 0
+    if (.not. ok) msg = 'cannot read '//file//" for '"//name//"': "//trim(err)
+  end subroutine
+
+  subroutine load_1d_other_precision_(file, a, ios, err)
+    !! stdlib's `load_npy` is exact-kind-only, but an exporter may not
+    !! always save weights in whatever precision Abaqus happens to be
+    !! built for. Retry once in the other real kind and narrow/widen the
+    !! result into `wp`, rather than requiring every export to match
+    !! Abaqus's build exactly.
+    character(len=*), intent(in) :: file
+    real(wp), allocatable, intent(inout) :: a(:)
+    integer, intent(inout) :: ios
+    character(len=:), allocatable, intent(inout) :: err
+
+    real(real32), allocatable :: a_sp(:)
+    real(real64), allocatable :: a_dp(:)
+
+    if (wp == real32) then
+      call load_npy(file, a_dp, iostat=ios, iomsg=err)
+      if (ios == 0) a = real(a_dp, wp)
+    else
+      call load_npy(file, a_sp, iostat=ios, iomsg=err)
+      if (ios == 0) a = real(a_sp, wp)
+    end if
+  end subroutine
+
+  subroutine load_2d_(self, name, a, ok, msg)
+    !! Load the rank-2 array called `name`.
+    !!
+    !! The exporter writes C-ordered `.npy` files, which stdlib reads
+    !! straight into a Fortran array of reversed shape. A NumPy
+    !! `(n_in, n_out)` kernel therefore arrives here as `(n_out, n_in)`,
+    !! already the layout `linear_t` wants -- see the note on `linear_t%w`.
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: name
+    real(wp), allocatable, intent(out) :: a(:, :)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    character(len=:), allocatable :: file, err
+    integer :: ios
+
+    call resolve(self, name, file, ok, msg)
+    if (.not. ok) return
+
+    call load_npy(file, a, iostat=ios, iomsg=err)
+    if (ios /= 0) call load_2d_other_precision_(file, a, ios, err)
+    ok = ios == 0
+    if (.not. ok) msg = 'cannot read '//file//" for '"//name//"': "//trim(err)
+  end subroutine
+
+  subroutine load_2d_other_precision_(file, a, ios, err)
+    !! See `load_1d_other_precision_` -- same fallback, rank 2.
+    character(len=*), intent(in) :: file
+    real(wp), allocatable, intent(inout) :: a(:, :)
+    integer, intent(inout) :: ios
+    character(len=:), allocatable, intent(inout) :: err
+
+    real(real32), allocatable :: a_sp(:, :)
+    real(real64), allocatable :: a_dp(:, :)
+
+    if (wp == real32) then
+      call load_npy(file, a_dp, iostat=ios, iomsg=err)
+      if (ios == 0) a = real(a_dp, wp)
+    else
+      call load_npy(file, a_sp, iostat=ios, iomsg=err)
+      if (ios == 0) a = real(a_sp, wp)
+    end if
+  end subroutine
+
+  ! --- helpers ----------------------------------------------------------
+
+  subroutine resolve(self, name, file, ok, msg)
+    !! Leaf name to the path of the file holding it. A miss lists what the
+    !! tree does hold: the names come from an exporter, and guessing at one
+    !! from a stack trace is no fun.
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: name
+    character(len=:), allocatable, intent(out) :: file
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    integer :: i
+
+    msg = ''
+    file = ''
+    i = index_of(self, name)
+    ok = i > 0
+    if (.not. ok) then
+      msg = "no array named '"//name//"' in "//self%path//'; it holds '// &
+            summary(self)
+      return
+    end if
+
+    if (len(self%dir) > 0) then
+      file = self%dir//'/'//self%file(i)%s
+    else
+      file = self%file(i)%s
+    end if
+  end subroutine
+
+  pure function index_of(self, name) result(i)
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: name
+    integer :: i, j
+
+    i = 0
+    if (.not. allocated(self%name)) return
+    do j = 1, size(self%name)
+      if (self%name(j)%s == name) then
+        i = j
+        return
+      end if
+    end do
+  end function
+
+  pure function summary(self) result(s)
+    !! The first few leaf names, for a "no such array" message.
+    class(tree_t), intent(in) :: self
+    character(len=:), allocatable :: s
+    integer :: i, n
+
+    n = self%n_arrays()
+    if (n == 0) then
+      s = 'no arrays at all'
+      return
+    end if
+
+    s = ''
+    do i = 1, min(n, MAX_LISTED)
+      if (i > 1) s = s//', '
+      s = s//self%name(i)%s
+    end do
+    if (n > MAX_LISTED) s = s//', ... ('//itoa(n)//' in total)'
+  end function
+
+  pure function key_err(self, key, ok) result(msg)
+    class(tree_t), intent(in) :: self
+    character(len=*), intent(in) :: key
+    logical, intent(in) :: ok
+    character(len=:), allocatable :: msg
+
+    if (ok) then
+      msg = ''
+    else
+      msg = "no '"//key//"' key in "//self%path
+    end if
+  end function
+
+  pure function leaf_err(path, i, what) result(msg)
+    character(len=*), intent(in) :: path, what
+    integer, intent(in) :: i
+    character(len=:), allocatable :: msg
+
+    msg = 'arrays/leaves entry '//itoa(i)//' of '//path//' '//what
+  end function
+
+  pure function dirname(path) result(d)
+    !! Everything before the last separator, empty for a bare file name.
+    !! Both separators are accepted: this path comes from an Abaqus job
+    !! directory on Windows and from fpm on either.
+    character(len=*), intent(in) :: path
+    character(len=:), allocatable :: d
+    integer :: i
+
+    d = ''
+    do i = len(path), 1, -1
+      if (path(i:i) == '/' .or. path(i:i) == '\') then
+        d = path(:i - 1)
+        return
+      end if
+    end do
+  end function
+
+  pure function itoa(i) result(s)
+    integer, intent(in) :: i
+    character(len=:), allocatable :: s
+    character(len=32) :: buf
+
+    write (buf, '(i0)') i
+    s = trim(buf)
+  end function
+
+end module

@@ -1,0 +1,25 @@
+# https://just.systems
+set windows-shell := ["cmd.exe", "/c"]
+
+# <<<<<<<< CHANGE HERE: Specify the path to the `Display-PANN/shell_vuel` root.
+export SHELL_VUEL_DIR := "../../"
+# =============================================================================
+
+# Export the path to the projects abaqus_python directory to gain access to its
+# Abaqus python modules through the abaqus_v6.env file.
+export SHELL_VUEL_ABAQUS_PYTHON := SHELL_VUEL_DIR + "/abaqus_python"
+
+src := replace(SHELL_VUEL_DIR, '\', '/')
+invocation_dir_native := invocation_directory_native()
+invocation_dir := replace(invocation_dir_native, '\', '/')
+
+materials_json := invocation_dir_native + "/materials.json"
+amalgamated := invocation_dir + "/amalgamated.for"
+
+[doc("Amalgamate, then start Abaqus/CAE with `args` (e.g. script=run.py).")]
+abq-cae *args:
+    just --justfile {{ src }}/justfile abq-cae {{ materials_json }} {{ amalgamated }} {{ args }}
+
+[doc("Write ./amalgamated.for using the invocation directory's materials.")]
+amalgamate:
+    just --justfile {{ src }}/justfile amalgamate {{ materials_json }} {{ amalgamated }}

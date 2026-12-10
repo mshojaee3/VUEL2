@@ -1,0 +1,291 @@
+#:include "ad_config.fypp"
+#:mute
+#! The formulas of each activation, written once. `y` gets the value at `x`,
+#! and `dy`, when given, the derivative. Both are written with generic
+#! operators, so the same text serves real(wp) and every dual type; the
+#! instantiating routine declares the locals (`r`, `e`) in the type of `x`.
+#:def SQUAREPLUS(x, y, dy=None)
+    r = sqrt(${x}$*${x}$ + SQUAREPLUS_B)
+    if (${x}$ >= 0.0_wp) then
+      ${y}$ = 0.5_wp*(${x}$ + r)
+    else
+      ! (r - x)*(r + x) = b: the same value without the cancellation of
+      ! x + r once x**2 dominates b
+      ${y}$ = (0.5_wp*SQUAREPLUS_B)/(r - ${x}$)
+    end if
+#:if dy is not None
+    ! 0.5*(1 + x/r) = y/r, which keeps the slope in the negative tail too
+    ${dy}$ = ${y}$/r
+#:endif
+#:enddef
+#:def SOFTPLUS(x, y, dy=None)
+    ! log(1 + exp(x)), with each branch exponentiating a non-positive number
+    ! only, so neither the value nor the slope overflows
+    if (${x}$ >= 0.0_wp) then
+      e = exp(-${x}$)
+      ${y}$ = ${x}$ + log(1.0_wp + e)
+#:if dy is not None
+      ${dy}$ = 1.0_wp/(1.0_wp + e)
+#:endif
+    else
+      e = exp(${x}$)
+      ${y}$ = log(1.0_wp + e)
+#:if dy is not None
+      ${dy}$ = e/(1.0_wp + e)
+#:endif
+    end if
+#:enddef
+#:endmute
+module nn_activation
+  !! Activation functions and the integer codes that select them.
+  !!
+  !! Each activation is provided for every value type that flows through a
+  !! forward pass: plain `real(wp)` for inference, and one dual type per
+  !! derivative order for the automatic differentiation the PANN models are
+  !! built on. The weights are `real(wp)` in every case -- only the
+  !! activations are carried through by the dual arithmetic.
+  !!
+  !! Each activation's value and derivative are defined once, in the
+  !! SOFTPLUS and SQUAREPLUS fypp macros at the top of activation.fypp.
+  !! From them come:
+  !!   - `softplus`/`squareplus` on reals: the value only;
+  !!   - `softplus_vd`/`squareplus_vd` on every type: value and derivative.
+  !!     Through `apply_act_with_deriv` they serve the backward sweep of
+  !!     `nn_mlp`, on every type; on a dual type they also serve the chain
+  !!     rule one level up.
+  !!   - `softplus`/`squareplus` on dual types: the chain rule with the
+  !!     analytical derivative, `y%d = f'(x%v) * x%d`, where `f'(x%v)` comes
+  !!     from `*_vd` one level down, so it carries the higher derivatives.
+  !!
+  !! Activations are selected by integer code rather than by procedure
+  !! pointer: the code is what a model file stores, it survives being copied
+  !! into a derived type, and it lets `apply_act` be inlined.
+  use kinds, only: wp
+  use forward_ad, only: sqrt, exp, log, assignment(=), &
+                        operator(+), operator(-), operator(*), operator(/), &
+                        operator(>=), &
+                        ${", ".join(T for T, _, _ in AD_TYPES)}$
+  implicit none
+  private
+  public :: ACT_LINEAR, ACT_SOFTPLUS, ACT_SQUAREPLUS
+  public :: apply_act, softplus, squareplus
+  public :: apply_act_with_deriv, softplus_vd, squareplus_vd
+  public :: act_from_name, act_name
+
+  integer, parameter :: ACT_LINEAR = 0, &
+                        ACT_SOFTPLUS = 1, &
+                        ACT_SQUAREPLUS = 2
+
+  real(wp), parameter :: SQUAREPLUS_B = 4.0_wp
+    !! Shift in squareplus, `0.5*(x + sqrt(x**2 + b))`. b = 4 is the usual
+    !! default and is what makes squareplus approximate softplus; it MUST
+    !! match the value the model was trained with.
+
+  ! Apply an activation in place to a whole vector.
+$:ad_interface('apply_act')
+  ! Apply an activation in place and return its derivative, on any type.
+$:ad_interface('apply_act_with_deriv')
+$:ad_interface('softplus')
+$:ad_interface('squareplus')
+  ! Value and derivative of an activation, on any type.
+$:ad_interface('softplus_vd')
+$:ad_interface('squareplus_vd')
+
+contains
+
+#:for SFX, TSPEC in ALL_TYPES
+  subroutine apply_act_${SFX}$(x, act)
+    !! ${TSPEC}$ vector, in place.
+    ${TSPEC}$, intent(inout) :: x(:)
+    integer, intent(in) :: act
+
+    select case (act)
+    case (ACT_LINEAR)
+      ! identity: nothing to do
+    case (ACT_SOFTPLUS)
+      x = softplus(x)
+    case (ACT_SQUAREPLUS)
+      x = squareplus(x)
+    case default
+      ! Unreachable for any code that came from act_from_name, which is the
+      ! only thing that turns a model file's name into a code -- mlp_init
+      ! also rejects an unknown code before any forward pass can run, so a
+      ! value reaching here means a bug elsewhere, not a bad model file.
+      ! This used to be `error stop`, so a hand-set code couldn't quietly
+      ! change the constitutive response -- but with this project's
+      ! Abaqus/Intel-compiler combination, `stop`/`error stop` anywhere in
+      ! the compiled code pulls in a runtime symbol Abaqus's own Fortran
+      ! runtime doesn't export, which stops the whole subroutine DLL from
+      ! loading, even for jobs that never reach this line. Falling through
+      ! as an identity is the safest thing left to do here.
+    end select
+  end subroutine
+
+#:endfor
+#:for SFX, TSPEC in ALL_TYPES
+  pure subroutine apply_act_with_deriv_${SFX}$(x, act, dx)
+    !! Activation in place, and its derivative at the input, for the
+    !! backward sweep of nn_mlp. ${TSPEC}$ signal. On reals, `x` comes out
+    !! bit-identical to what apply_act gives; on a dual signal its value lane
+    !! does, and its derivative lanes agree to rounding (they come from the
+    !! dual arithmetic of the formula, not from the chain rule).
+    ${TSPEC}$, intent(inout) :: x(:)
+      !! In: the pre-activation z. Out: the activation of z.
+    integer, intent(in) :: act
+    ${TSPEC}$, intent(out) :: dx(:)
+      !! The derivative of the activation at z, same size as x. On a dual
+      !! signal it carries the higher derivatives too.
+    ${TSPEC}$ :: y
+    integer :: i
+
+    select case (act)
+    case (ACT_SOFTPLUS)
+      do i = 1, size(x)
+        call softplus_vd(x(i), y, dx(i))
+        x(i) = y
+      end do
+    case (ACT_SQUAREPLUS)
+      do i = 1, size(x)
+        call squareplus_vd(x(i), y, dx(i))
+        x(i) = y
+      end do
+    case default
+      ! ACT_LINEAR, and the codes apply_act also treats as the identity
+      dx = 1.0_wp
+    end select
+  end subroutine
+
+#:endfor
+
+  ! ==================================================================
+  ! softplus:  log(1 + exp(x))
+
+  elemental function softplus_real(x) result(y)
+    real(wp), intent(in) :: x
+    real(wp) :: y
+    real(wp) :: e
+
+    @:SOFTPLUS(x, y)
+  end function
+
+#:for SFX, TSPEC in ALL_TYPES
+  elemental subroutine softplus_vd_${SFX}$(x, y, dy)
+    ${TSPEC}$, intent(in) :: x
+    ${TSPEC}$, intent(out) :: y, dy
+    ${TSPEC}$ :: e
+
+    @:SOFTPLUS(x, y, dy)
+  end subroutine
+
+#:endfor
+#:for T, k, N in AD_TYPES
+#:set B = "real(wp)" if k == 1 else "type({})".format(dual_name(k - 1, N))
+  elemental function softplus_${T}$(x) result(y)
+    !! Chain rule with the analytical derivative, evaluated one level down.
+    type(${T}$), intent(in) :: x
+    type(${T}$) :: y
+    ${B}$ :: yv, dyv
+
+    call softplus_vd(x%v, yv, dyv)
+    y%v = yv
+    y%d = dyv*x%d
+  end function
+
+#:endfor
+  ! ==================================================================
+  ! squareplus:  0.5*(x + sqrt(x**2 + b))
+
+  elemental function squareplus_real(x) result(y)
+    real(wp), intent(in) :: x
+    real(wp) :: y
+    real(wp) :: r
+
+    @:SQUAREPLUS(x, y)
+  end function
+
+#:for SFX, TSPEC in ALL_TYPES
+  elemental subroutine squareplus_vd_${SFX}$(x, y, dy)
+    ${TSPEC}$, intent(in) :: x
+    ${TSPEC}$, intent(out) :: y, dy
+    ${TSPEC}$ :: r
+
+    @:SQUAREPLUS(x, y, dy)
+  end subroutine
+
+#:endfor
+#:for T, k, N in AD_TYPES
+#:set B = "real(wp)" if k == 1 else "type({})".format(dual_name(k - 1, N))
+  elemental function squareplus_${T}$(x) result(y)
+    !! Chain rule with the analytical derivative, evaluated one level down.
+    type(${T}$), intent(in) :: x
+    type(${T}$) :: y
+    ${B}$ :: yv, dyv
+
+    call squareplus_vd(x%v, yv, dyv)
+    y%v = yv
+    y%d = dyv*x%d
+  end function
+
+#:endfor
+  ! ==================================================================
+  ! name <-> code
+
+  subroutine act_from_name(name, act, ok)
+    !! Map the activation name a model file carries onto its code. `ok` is
+    !! false for an unknown name, and `act` is then meaningless -- this is
+    !! the one place a bad name should be caught, because everything
+    !! downstream only ever sees the code.
+    character(len=*), intent(in) :: name
+    integer, intent(out) :: act
+    logical, intent(out) :: ok
+
+    ok = .true.
+    select case (lower(trim(adjustl(name))))
+    case ('linear', 'identity', 'none')
+      act = ACT_LINEAR
+    case ('softplus')
+      act = ACT_SOFTPLUS
+    case ('squareplus')
+      act = ACT_SQUAREPLUS
+    case default
+      act = ACT_LINEAR
+      ok = .false.
+    end select
+  end subroutine
+
+  pure function act_name(act) result(name)
+    !! Inverse of `act_from_name`, for diagnostics.
+    integer, intent(in) :: act
+    character(len=:), allocatable :: name
+
+    select case (act)
+    case (ACT_LINEAR)
+      name = 'linear'
+    case (ACT_SOFTPLUS)
+      name = 'softplus'
+    case (ACT_SQUAREPLUS)
+      name = 'squareplus'
+    case default
+      name = 'unknown'
+    end select
+  end function
+
+  pure function lower(s) result(t)
+    !! ASCII lower-case. Hand-rolled rather than stdlib's to_lower so that
+    !! nn/ stays free of dependencies the amalgamated Abaqus build cannot
+    !! resolve.
+    character(len=*), intent(in) :: s
+    character(len=len(s)) :: t
+    integer :: i, c
+
+    do i = 1, len(s)
+      c = iachar(s(i:i))
+      if (c >= iachar('A') .and. c <= iachar('Z')) then
+        t(i:i) = achar(c - iachar('A') + iachar('a'))
+      else
+        t(i:i) = s(i:i)
+      end if
+    end do
+  end function
+
+end module

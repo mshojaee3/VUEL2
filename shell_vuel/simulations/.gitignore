@@ -1,0 +1,26 @@
+# Abaqus files
+*.rpy
+*.rpy.*
+*.rec
+*.log
+*.dmp
+*.7
+*.abq
+*.com
+*.dat
+*.ipm
+*.mdl
+*.msg
+*.pac
+*.prt
+*.res
+*.sel
+*.sta
+*.stt
+*.fin
+
+# Amalgamted subroutine file
+amalgamated.for
+
+# Outputs files
+*.csv

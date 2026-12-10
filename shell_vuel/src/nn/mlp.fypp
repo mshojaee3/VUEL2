@@ -1,0 +1,314 @@
+#:include "ad_config.fypp"
+module nn_mlp
+  !! A multi-layer perceptron: a chain of affine layers, each followed by an
+  !! activation.
+  !!
+  !! `forward` is the one way to evaluate it, and the signal type decides
+  !! what comes out:
+  !!   - `real(wp)`: the output;
+  !!   - a first-order dual type: the output and its first derivatives;
+  !!   - a second-order dual type: the second derivatives as well.
+  !!
+  !! On a dual signal the net is one operation with a known derivative, the
+  !! way an activation is: `value_and_jacobian` evaluates the net and its
+  !! Jacobian on the components one level down, from one forward sweep and
+  !! one backward sweep per output, and each derivative direction of the
+  !! output is the Jacobian applied to that direction of the input. On a
+  !! second-order signal the components are first-order duals, so the
+  !! Jacobian carries its own derivatives -- forward-mode AD over the
+  !! hand-written backward sweep -- and those become the second derivatives.
+  !!
+  !! The caller passes only the input and the output. The work arrays are
+  !! automatic, so they are per call and on the stack: thread-safe, since
+  !! Abaqus/Explicit calls the VUEL from several threads at once, and
+  !! without a heap allocation in the innermost loop of the analysis. They
+  !! are sized by `n_max` and `n_act`, and the Jacobian by `n_out x n_in`.
+  use kinds, only: wp
+  use nn_linear, only: linear_t
+  use nn_activation, only: apply_act, apply_act_with_deriv, act_name
+  use forward_ad, only: assignment(=), operator(+), operator(*), &
+                        ${", ".join(T for T, _, _ in AD_TYPES)}$
+  implicit none
+  private
+  public :: mlp_t
+
+  type :: mlp_t
+    !! A feed-forward network. Build it with `init`, evaluate it with
+    !! `forward`.
+    type(linear_t), allocatable :: layers(:)
+    integer, allocatable :: act(:)
+      !! One activation code per layer, applied after that layer's affine
+      !! map. The last entry is the output activation, `ACT_LINEAR` for a
+      !! net whose output is a potential.
+    integer :: n_max = 0
+      !! The widest signal the net ever holds: the input width or the widest
+      !! layer output, whichever is larger. Sizes the sweep's work arrays.
+    integer :: n_act = 0
+      !! The summed output widths of all layers: the length of the
+      !! activation derivatives a backward sweep needs.
+  contains
+    procedure, pass(self) :: init => mlp_init
+#:for SFX, _ in ALL_TYPES
+    procedure, pass(self) :: forward_${SFX}$ => mlp_forward_${SFX}$
+#:endfor
+    generic :: forward => ${", ".join("forward_" + S for S, _ in ALL_TYPES)}$
+    procedure, pass(self) :: n_in => mlp_n_in
+    procedure, pass(self) :: n_out => mlp_n_out
+  end type
+
+  ! The layers in order, on any signal type.
+$:ad_interface('sweep')
+  ! Output and Jacobian, on any signal type.
+$:ad_interface('value_and_jacobian')
+
+contains
+
+  subroutine mlp_init(self, layers, act, ok, msg)
+    !! Assemble a net from layers that are already built, and the activation
+    !! that follows each of them.
+    !!
+    !! Everything a wrong model file can get wrong about the topology is
+    !! caught here, once, so the forward pass can loop without checking:
+    !! that the layers chain, that each one was actually built, and that the
+    !! activation codes exist. On failure the net is left unbuilt.
+    class(mlp_t), intent(out) :: self
+    type(linear_t), intent(in) :: layers(:)
+    integer, intent(in) :: act(:)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+
+    integer :: i
+    character(len=256) :: buf
+
+    ok = .false.
+    msg = ''
+
+    if (size(layers) < 1) then
+      msg = 'nn_mlp: a net needs at least one layer'
+      return
+    end if
+
+    if (size(act) /= size(layers)) then
+      write (buf, '(a,i0,a,i0,a)') 'nn_mlp: ', size(act), &
+        ' activation codes for ', size(layers), ' layers'
+      msg = trim(buf)
+      return
+    end if
+
+    do i = 1, size(layers)
+      if (.not. allocated(layers(i)%w) .or. layers(i)%n_in < 1) then
+        write (buf, '(a,i0,a)') 'nn_mlp: layer ', i, ' was never built'
+        msg = trim(buf)
+        return
+      end if
+
+      ! act_name is the single record of which codes exist; anything it
+      ! cannot name would otherwise reach apply_act's unreachable-in-theory
+      ! default case mid-analysis.
+      if (act_name(act(i)) == 'unknown') then
+        write (buf, '(a,i0,a,i0)') 'nn_mlp: layer ', i, &
+          ' has unknown activation code ', act(i)
+        msg = trim(buf)
+        return
+      end if
+
+      if (i > 1) then
+        if (layers(i - 1)%n_out /= layers(i)%n_in) then
+          write (buf, '(a,i0,a,i0,a,i0,a,i0)') 'nn_mlp: layer ', i - 1, &
+            ' outputs ', layers(i - 1)%n_out, ' values but layer ', i, &
+            ' expects ', layers(i)%n_in
+          msg = trim(buf)
+          return
+        end if
+      end if
+    end do
+
+    ! Explicit, not intrinsic, allocation (see nn_linear's linear_init).
+    allocate (self%layers(size(layers)))
+    self%layers(:) = layers
+    allocate (self%act(size(act)))
+    self%act(:) = act
+    self%n_max = max(layers(1)%n_in, maxval(layers%n_out))
+    self%n_act = sum(layers%n_out)
+
+    ok = .true.
+  end subroutine
+
+  subroutine mlp_forward_real(self, x, y)
+    !! The net on a real signal. Defines `y(1:n_out)`.
+    class(mlp_t), intent(in) :: self
+    real(wp), intent(in) :: x(:)
+    real(wp), intent(out) :: y(:)
+    logical :: ok
+
+    call check_ready(self, size(x), size(y), ok)
+    if (.not. ok) then
+      y = 0.0_wp ! net not built, or x or y too short; see check_ready
+      return
+    end if
+
+    call sweep(self, x, y)
+  end subroutine
+
+#:for T, k, N in AD_TYPES
+#:set B = "real(wp)" if k == 1 else "type({})".format(dual_name(k - 1, N))
+  subroutine mlp_forward_${T}$(self, x, y)
+    !! The net on a ${T}$ signal, through its derivative rule. Defines
+    !! `y(1:n_out)`.
+    class(mlp_t), intent(in) :: self
+    type(${T}$), intent(in) :: x(:)
+    type(${T}$), intent(out) :: y(:)
+    logical :: ok
+
+    call check_ready(self, size(x), size(y), ok)
+    if (.not. ok) then
+      y = 0.0_wp ! net not built, or x or y too short; see check_ready
+      return
+    end if
+
+    call rule_${T}$(self, x, y, self%n_in(), self%n_out())
+  end subroutine
+
+  subroutine rule_${T}$(self, x, y, n_in, n_out)
+    !! The derivative rule of the whole net: output and Jacobian one level
+    !! down, then y(j)%d(k) = sum_i jac(j, i) * x(i)%d(k). The sizes come in
+    !! as arguments so that the work arrays are exactly n_out x n_in.
+    class(mlp_t), intent(in) :: self
+    type(${T}$), intent(in) :: x(:)
+    type(${T}$), intent(out) :: y(:)
+    integer, intent(in) :: n_in, n_out
+    ${B}$ :: yv(n_out), jac(n_out, n_in)
+    integer :: i, j, k
+
+    call value_and_jacobian(self, x(1:n_in)%v, yv, jac)
+    do j = 1, n_out
+      y(j)%v = yv(j)
+      do k = 1, size(y(j)%d)
+        y(j)%d(k) = 0.0_wp
+        do i = 1, n_in
+          y(j)%d(k) = y(j)%d(k) + jac(j, i)*x(i)%d(k)
+        end do
+      end do
+    end do
+  end subroutine
+
+#:endfor
+#:for SFX, TSPEC in ALL_TYPES
+  subroutine sweep_${SFX}$(self, x, y, dbuf)
+    !! The layers in order: affine map, then activation. Defines
+    !! `y(1:n_out)`. With `dbuf` (length n_act), each layer's activation
+    !! derivative is kept there, back to back, for a backward sweep.
+    class(mlp_t), intent(in) :: self
+    ${TSPEC}$, intent(in) :: x(:)
+    ${TSPEC}$, intent(out) :: y(:)
+    ${TSPEC}$, intent(out), optional :: dbuf(:)
+    ${TSPEC}$ :: xbuf(self%n_max), ybuf(self%n_max)
+    integer :: i, k, n_layers, n_in, n_out
+
+    n_layers = size(self%layers)
+    associate (l => self%layers)
+      n_in = l(1)%n_in
+      xbuf(1:n_in) = x(1:n_in)
+      k = 0
+      do i = 1, n_layers
+        n_in = l(i)%n_in
+        n_out = l(i)%n_out
+        call l(i)%forward(xbuf(1:n_in), ybuf(1:n_out))
+        if (present(dbuf)) then
+          call apply_act_with_deriv(ybuf(1:n_out), self%act(i), dbuf(k+1:k+n_out))
+          k = k + n_out
+        else
+          call apply_act(ybuf(1:n_out), self%act(i))
+        end if
+
+        ! Feed this layer's output back in as the next layer's input. The
+        ! copy is O(width) against the layer's O(width**2) matvec, which is
+        ! why the buffers are not swapped round instead.
+        if (i < n_layers) xbuf(1:n_out) = ybuf(1:n_out)
+      end do
+      y(1:n_out) = ybuf(1:n_out)
+    end associate
+  end subroutine
+
+  subroutine value_and_jacobian_${SFX}$(self, x, y, jac)
+    !! The net's output and its Jacobian, jac(j, i) = d y(j) / d x(i), from
+    !! one forward sweep and one backward sweep per output. On a dual signal
+    !! the Jacobian carries its own derivatives, which the derivative rule
+    !! one level up turns into higher derivatives of the output. Expects a
+    !! built net, `y(1:n_out)` and `jac(1:n_out, 1:n_in)`.
+    class(mlp_t), intent(in) :: self
+    ${TSPEC}$, intent(in) :: x(:)
+    ${TSPEC}$, intent(out) :: y(:), jac(:, :)
+    ${TSPEC}$ :: dbuf(self%n_act), gbuf(self%n_max), hbuf(self%n_max)
+    integer :: i, j, k, n_in, n_out
+
+    call sweep(self, x, y, dbuf)
+
+    associate (l => self%layers)
+      do j = 1, l(size(l))%n_out
+        ! gbuf holds d y(j) / d(layer output), starting from the unit vector
+        ! e_j at the output; hbuf receives d y(j) / d(layer input).
+        gbuf(1:l(size(l))%n_out) = 0.0_wp
+        gbuf(j) = 1.0_wp
+        k = self%n_act
+        do i = size(l), 1, -1
+          n_in = l(i)%n_in
+          n_out = l(i)%n_out
+          k = k - n_out
+          gbuf(1:n_out) = gbuf(1:n_out)*dbuf(k+1:k+n_out)
+          call l(i)%backward(gbuf(1:n_out), hbuf(1:n_in))
+          gbuf(1:n_in) = hbuf(1:n_in)
+        end do
+        jac(j, 1:l(1)%n_in) = gbuf(1:l(1)%n_in)
+      end do
+    end associate
+  end subroutine
+
+#:endfor
+  subroutine check_ready(self, n_x, n_y, ok)
+    !! Guard `forward` against a net that was never built and against an
+    !! input or output too short for it.
+    !!
+    !! Once per forward call, not once per element, against a matvec that is
+    !! quadratic in the layer width -- cheap enough to keep in the hot path.
+    !!
+    !! `ok` is false, rather than this being an `error stop`, because with
+    !! this project's Abaqus/Intel-compiler combination `stop`/`error stop`
+    !! anywhere in the compiled code pulls in a runtime symbol Abaqus's own
+    !! Fortran runtime doesn't export, which stops the whole subroutine DLL
+    !! from loading, even for jobs that never reach this line. The caller
+    !! (mlp_forward_*) must check `ok` and not go on to evaluate the net
+    !! when it is false.
+    class(mlp_t), intent(in) :: self
+    integer, intent(in) :: n_x, n_y
+    logical, intent(out) :: ok
+
+    ok = .false.
+
+    if (.not. allocated(self%layers)) return ! forward called on a net that was never built
+
+    if (n_x < self%layers(1)%n_in) return ! input shorter than the first layer
+    if (n_y < self%layers(size(self%layers))%n_out) return ! output shorter than the last layer
+
+    ok = .true.
+  end subroutine
+
+  pure function mlp_n_in(self) result(n)
+    !! Width the net expects, 0 before it is built.
+    class(mlp_t), intent(in) :: self
+    integer :: n
+
+    n = 0
+    if (allocated(self%layers)) n = self%layers(1)%n_in
+  end function
+
+  pure function mlp_n_out(self) result(n)
+    !! Width the net returns, 0 before it is built.
+    class(mlp_t), intent(in) :: self
+    integer :: n
+
+    n = 0
+    if (allocated(self%layers)) n = self%layers(size(self%layers))%n_out
+  end function
+
+end module

@@ -1,0 +1,6 @@
+{
+  "materials": [
+    { "slot": 1, "kind": 1, "file": "default_shell_linear.json" },
+    { "slot": 2, "kind": 2, "file": "default_shell_pann/model.json" }
+  ]
+}

@@ -1,0 +1,560 @@
+module pann_models
+    ! Physics-augmented neural network consitutive models
+    use dnaoad_types, only: dp
+    use dnaoad_2r
+    implicit none
+    private
+
+    public :: model, make_model
+    ! Added activation kind codes (replacing procedure pointers)
+    integer, parameter :: ACT_LINEAR = 0, ACT_SOFTPLUS = 1
+
+    type, abstract :: model
+        !! An abstract model type.
+        private
+    contains
+        procedure (build_if), pass(self), deferred :: build
+        procedure (eval_if), pass(self), deferred :: eval
+        procedure (const_if), nopass, deferred :: nh
+        procedure (const_if), nopass, deferred :: nsig
+    end type model
+
+    abstract interface
+        subroutine build_if(self, topo, prms)
+            !! Interface for building an instance of model.
+            import model
+            import dp
+            ! Arguments
+            class(model), intent(inout) :: self
+            integer, intent(in), dimension(:) :: topo
+                !! The topology of the model, e.g. number of hidden layers and their sizes.
+            real(dp), intent(in), dimension(:) :: prms
+                !! The parameters of the model, e.g. weights and biases.
+        end subroutine build_if
+
+        subroutine eval_if(self, eps, sig, cmat, nsig, h1, h2, nh)
+            !! Interface for evaluating the model as called by FEAP.
+            import :: model
+            import dp
+
+            ! Arguments
+            class(model), intent(in) :: self
+            real(dp), intent(in) :: eps(:)
+            real(dp), intent(inout) :: sig(:)
+            real(dp), intent(out) :: cmat(:,:)
+            integer, intent(in) :: nsig, nh
+            real(dp), intent(in) :: h1(:)
+            real(dp), intent(out) :: h2(:)
+
+        end subroutine eval_if
+
+        function const_if() result(val)
+            integer :: val
+            !! Interface for getting the number of history variables used by the model.
+            !! This is required by FEAP.
+        end function const_if
+    end interface
+
+    type :: layer
+        !! An object holding the weights and biases of one neural network layer.
+        integer :: n_in
+        integer :: n_out
+        real(dp), allocatable :: w(:,:), b(:)
+    end type layer
+
+    type :: ffnn
+        !! A feed-forward neural network type
+        type(layer), allocatable :: layers(:)
+        integer :: n_max
+        integer :: act_type        ! hidden layers activation
+        integer :: final_act_type  ! output layer activation
+    contains
+        procedure, pass(self) :: forward => ffnn_forward
+    end type
+
+    type, extends(model) :: shell0
+        !! A thermodynamically consistent shell PANN consitutive model.
+        type(ffnn) :: nn
+
+        real(dp) :: nn0
+            !! The value of the neural network at zero strain. This value is required
+            !! For the computation of the energy normalization term.
+        real(dp), dimension(8) :: dnndsig0
+            !! Derivative of the NN as zero strain. This value is required
+            !! For the compuation of the stress normalization term.
+
+    contains
+        procedure :: build => shell0_build
+        procedure :: eval => shell0_eval
+
+        procedure, nopass :: nh => one
+        procedure, nopass :: nsig => eight
+
+        procedure, private, pass(self) :: forward => shell0_forward
+        procedure, private, pass(self) :: nn_forward => shell0_nn_forward
+    end type
+
+    contains
+
+    ! ------------------------------------------------------------------
+    ! Constant number returning functions
+    ! ------------------------------------------------------------------
+
+    function zero() result(val)
+        integer :: val
+        val = 0
+    end function zero
+
+    function one() result(val)
+        integer :: val
+        val = 1
+    end function one
+
+    function eight() result(val)
+        integer :: val
+        val = 8
+    end function eight
+
+    ! ==================================================================
+    ! Model factory
+    function make_model(m_type, topo, prms) result(m)
+        !! Create and return a model instance based on the specified type.
+
+        ! Arguments
+        integer, intent(in) :: m_type
+            !! The type of model to build. The available types are:
+            !! - 0: pann - A neural network model with multiple layers.
+        integer, intent(in), dimension(:) :: topo
+            !! The topology of the model, e.g. number of hidden layers and their sizes.
+        real(dp), intent(in), dimension(:) :: prms
+            !! The parameters of the model, e.g. weights and biases.
+            !! The meaning of the parameters depends on the model type.
+
+        ! Returns
+        class(model), allocatable :: m
+            !! The constructed model instance.
+
+        select case (m_type)
+        case (0)
+            allocate(shell0 :: m)
+            call m%build(topo, prms)  ! Build the neural network layers
+        case default
+            print *, 'Error: Unsupported model type: ', m_type
+            stop
+        end select
+    end function
+
+    ! ==================================================================
+    ! Hyperelastic, thermodynamically consistent shell PANN model
+    subroutine shell0_build(self, topo, prms)
+        !! Build the internals of a pann type model by reading the
+        !! PANN configuration file and assigning weights and biases to
+        !! its layers.
+        !!
+        !! Format of the PANN configuration file:
+        !! ```
+        !! mate
+        !! 0
+        !!
+        !! topo
+        !! nh       ! the number of hidden layers
+        !! nh1      ! the list of hidden layer sizes, e.g. 8, 8, 2
+        ! ...
+        !! nhH
+        !!
+        !! prms
+        !! nprms    !the integer number of parameters (weights & biases)
+        !! w0       ! the list of parameters
+        !! wend
+        !!
+        !! stop
+        !! ```
+
+        ! Arguments
+        class(shell0), intent(inout) :: self
+            !! The pann model instance to build.
+        integer, intent(in), dimension(:) :: topo
+            !! The topology of the model, e.g. number of hidden layers and their sizes.
+        real(dp), intent(in), dimension(:) :: prms
+            !! The parameters of the model, e.g. weights and biases.
+
+        integer:: i, j, nl, nh, n_in, n_out, j_in, j_out, old_order
+        real(dp), dimension(self%nsig()) :: eps0
+        real(dp), dimension(self%nsig(), self%nsig()) :: cmat_placeholder
+        type(dual_2r), allocatable :: xbuf(:), ybuf(:)
+
+
+        ! ==============================================================
+        ! Build the nerual network layers
+        nl = size(topo) + 1 ! Number of layers including the output layer
+
+        allocate(self%nn%layers(nl))
+
+        ! Initialize activations (1 = softplus for hidden, 0 = linear for output)
+        self%nn%act_type       = ACT_SOFTPLUS
+        self%nn%final_act_type = ACT_LINEAR
+
+        ! Assign the parameters in prms to every layer
+        j_in = 1
+        j_out = 0
+        do i = 1, nl
+            if (i == 1) then ! First layer
+                n_in = 8 ! The default for a Mindlin-Reissner shell constitutive model
+                n_out = topo(i) ! The Number of elements in the first hidden layer
+            else if (i == nl) then ! Last layer (output layer)
+                n_in = topo(i-1)
+                n_out = 1  ! Output layer always has 1 output
+            else ! Hidden layers
+                n_in = topo(i-1)
+                n_out = topo(i)
+            end if
+
+            self%nn%layers(i)%n_in = n_in
+            self%nn%layers(i)%n_out = n_out
+
+            ! Assign weights
+            j_in = j_out + 1
+            j_out = j_in + n_in * n_out - 1
+            self%nn%layers(i)%w = reshape(prms(j_in:j_out), [n_out, n_in])
+
+            ! Assign biases
+            j_in = j_out + 1
+            j_out = j_in + n_out - 1
+            self%nn%layers(i)%b = prms(j_in:j_out)
+        end do
+
+        ! Find the maximum layer size
+        self%nn%n_max = self%nn%layers(1)%n_in
+        do i = 1, nl
+            if (self%nn%n_max < self%nn%layers(i)%n_out) then
+                self%nn%n_max = self%nn%layers(i)%n_out
+            end if
+        end do
+
+        ! ==============================================================
+        ! Calculate the values of the normalization terms
+        allocate(xbuf(self%nn%n_max), ybuf(self%nn%n_max))
+        call init(xbuf)
+        call init(ybuf)
+
+        eps0 = 0.0_dp
+        call valgradhess(wrapper, eps0, self%nn0, self%dnndsig0, cmat_placeholder)
+
+        contains
+          function wrapper(x) result(y)
+            type(dual_2r), intent(in), dimension(:) :: x
+            type(dual_2r) :: y
+            call self%nn_forward(x, y, xbuf, ybuf)
+          end function wrapper
+    end subroutine shell0_build
+
+    subroutine shell0_forward(self, x, y, xbuf, ybuf)
+        !! Evaluate the forward pass through the pann model
+        !! (including normalization terms).
+        class(shell0), intent(in) :: self
+        type(dual_2r), intent(in), dimension(:) :: x
+        type(dual_2r), intent(inout) :: xbuf(:), ybuf(:)
+        type(dual_2r), intent(out) :: y
+
+        integer :: i
+
+        call self%nn_forward(x, y, xbuf, ybuf)
+        y = y - self%nn0
+        do i = 1, size(x)
+            y = y - self%dnndsig0(i) * x(i)
+        end do
+    end subroutine shell0_forward
+
+    subroutine shell0_nn_forward(self, x, y, xbuf, ybuf)
+        !! Evaluate a forward pass through the nn part of the pann model.
+        class(shell0), intent(in) :: self
+        type(dual_2r), intent(in) :: x(:)
+        type(dual_2r), intent(out) :: y
+        type(dual_2r), intent(inout) :: xbuf(:), ybuf(:)
+
+        type(dual_2r), dimension(1) :: yw
+
+        call self%nn%forward(x, yw, xbuf, ybuf)
+        y = yw(1)
+    end subroutine shell0_nn_forward
+
+    subroutine shell0_eval(self, eps, sig, cmat, nsig, h1, h2, nh)
+        class(shell0), intent(in) :: self
+        real(dp), intent(in)    :: eps(:)
+        real(dp), intent(inout) :: sig(:)
+        real(dp), intent(out)   :: cmat(:,:)
+        integer, intent(in) :: nsig, nh
+        real(dp), intent(in)    :: h1(:)
+        real(dp), intent(out)   :: h2(:)
+
+        integer :: i
+        type(dual_2r), allocatable :: xbuf(:), ybuf(:)
+
+        allocate(xbuf(self%nn%n_max), ybuf(self%nn%n_max))
+
+        call init(xbuf)
+        call init(ybuf)
+
+        call valgradhess(wrapper, eps, h2(1), sig, cmat)
+
+        contains
+        function wrapper(x) result(y)
+            !! A wrapper required since gradient only accepts functions
+            !! with a specific interface. Type-bound methods are not
+            !! directly compatible with this interface.
+            type(dual_2r), intent(in), dimension(:) :: x
+            type(dual_2r) :: y
+            call self%forward(x, y, xbuf, ybuf)
+        end function wrapper
+
+    end subroutine shell0_eval
+
+    subroutine ffnn_forward(self, x, y, xbuf, ybuf)
+        !! Workspace version: caller provides thread-private buffers (size >= n_max, components allocated for current order).
+        class(ffnn), intent(in) :: self
+        type(dual_2r), intent(in)  :: x(:)
+        type(dual_2r), intent(out) :: y(:)
+        type(dual_2r), intent(inout) :: xbuf(:), ybuf(:)
+        integer :: i, n_layers, n_in, n_out
+
+        associate(l => self%layers)
+
+        n_layers = size(l)
+
+        ! Load input
+        xbuf = 0.0_dp
+        xbuf(1:l(1)%n_in) = x(1:l(1)%n_in)
+
+        ! Hidden layers
+        do i=1,n_layers-1
+            n_in  = l(i)%n_in
+            n_out = l(i)%n_out
+
+            call linear_rdr(l(i)%w(1:n_out,1:n_in), xbuf(1:n_in), &
+                            l(i)%b(1:n_out), ybuf(1:n_out), n_in, n_out)
+            call apply_activation(ybuf(1:n_out), self%act_type)
+
+            xbuf(1:n_out) = ybuf(1:n_out)
+        end do
+
+        ! Output layer
+        n_in  = l(n_layers)%n_in
+        n_out = l(n_layers)%n_out
+
+        call linear_rdr(l(n_layers)%w(1:n_out,1:n_in), xbuf(1:n_in), &
+                        l(n_layers)%b(1:n_out), ybuf(1:n_out), n_in, n_out)
+        call apply_activation(ybuf(1:n_out), self%final_act_type)
+
+        end associate
+        y = ybuf(1:n_out)
+
+    end subroutine ffnn_forward
+
+    subroutine linear_rdr(w, x, b, y, n_in, n_out)
+        !! Fused real*dual matvec with bias initialization (no allocations).
+        integer, intent(in) :: n_in, n_out
+        real(dp), intent(in) :: w(:, :)
+        type(dual_2r), intent(in) :: x(:)
+        real(dp), intent(in) :: b(:)
+        type(dual_2r), intent(out) :: y(:)
+        integer :: i, j, k
+
+        y(1:n_out) = b(1:n_out)
+
+        do j = 1, n_in
+            do i = 1, n_out
+               y(i) = y(i) + w(i,j) * x(j)
+            end do
+        end do
+    end subroutine linear_rdr
+
+    ! New helper replacing procedure pointer calls
+    subroutine apply_activation(x, kind)
+        type(dual_2r), intent(inout) :: x(:)
+        integer, intent(in) :: kind
+        integer :: i
+        select case(kind)
+        case (ACT_LINEAR)
+            ! do nothing
+        case (ACT_SOFTPLUS)
+            x = softplus(x)
+        case default
+            stop 'Unknown activation kind'
+        end select
+    end subroutine apply_activation
+
+    ! ==================================================================
+    ! activation
+    elemental function softplus(a) result(b)
+        type(dual_2r), intent(in) :: a
+        type(dual_2r) :: b
+
+        b = log(1.0_dp + exp(a))
+    end function softplus
+end module pann_models
+
+! ----------------------------------------------------------------------
+! Physics-augmented neural network (PANN) material module
+! ----------------------------------------------------------------------
+module pannmate
+    use dnaoad_types, only: dp
+    use pann_models, only: model, make_model
+    implicit none
+    private
+    public :: build, eval, get_nh, get_nsig
+
+    character(len=4), parameter :: macro_fmt = '(a4)'
+        !! A format string for reading the macro name from the PANN configuration file.
+    class(model), allocatable :: pann_model
+        !! The PANN model instance that will be built from the configuration file.
+
+    contains
+    subroutine build(fname)
+        !! Read the PANN configuration file and build the model.
+        !!
+        !! The created model is stored in the module variable `pann_model`.
+        implicit none
+
+        ! Arguments
+        character(len=*), intent(in) :: fname
+            !! The name of the PANN configuration file to read.
+
+        character(len=4) :: line
+        integer :: i, j, unit, io, m_type, n_topo, n_prms
+        logical :: found_mate, found_topo, found_prms, found_stop
+        integer, allocatable :: topo(:)
+        real(dp), allocatable :: prms(:)
+
+        found_mate = .false.
+        found_topo = .false.
+        found_prms = .false.
+        found_stop = .false.
+
+        open(newunit=unit, file=fname, status='old', action='read', iostat=io)
+        if (io /= 0) then
+            print *, 'Error opening file: ', trim(fname)
+            stop
+        end if
+
+        i = 1
+        do while(.not. found_stop)
+            read(unit, macro_fmt, iostat=io) line
+            if (io /= 0) exit
+
+            if (line == 'mate') then
+                found_mate = .true.
+                read (unit, '(i)', iostat=io) m_type
+
+            else if (line == 'topo') then
+                found_topo = .true.
+
+                ! Make sure that 'mate' was found before 'topo'
+                if (.not. found_mate) then
+                    write (*, '(a)') "Error: 'mate' not found before 'topo' in ", trim(fname)
+                    stop
+                end if
+
+                read(unit, '(i)', iostat=io) n_topo
+                if (io /= 0) exit
+
+                allocate(topo(n_topo))
+
+                do j = 1, n_topo
+                    read(unit, '(i)', iostat=io) topo(j)
+                    if (io /= 0) exit
+                end do
+
+            else if (line == 'prms') then
+                found_prms = .true.
+                ! Make sure that 'topo' was found before 'prms'
+                if (.not. found_topo) then
+                    write (*, '(a)') "Error: 'topo' not found before 'prms' in ", trim(fname)
+                    stop
+                end if
+
+                read(unit, '(i)', iostat=io) n_prms  ! Read number of parameters
+                if (io /= 0) exit
+
+                allocate(prms(n_prms))
+
+                do j = 1, n_prms
+                    read(unit, '(f)', iostat=io) prms(j)
+                    if (io /= 0) exit
+                end do
+
+            else if (line == "stop") then
+                found_stop = .true.
+
+                ! Make sure that 'prms' was found before 'stop'
+                if (.not. found_prms) then
+                    write (*, '(a)') "Error: 'prms' not found before 'stop' in ", trim(fname)
+                    stop
+                end if
+            end if
+        end do
+
+        if (io > 0) print *, "Error reading line ", i, " in ", trim(fname)
+
+        pann_model = make_model(m_type, topo, prms)
+
+        close(unit)
+
+    end subroutine build
+
+    subroutine eval(eps, sig, cmat, nsig, h1, h2, nh)
+        implicit none
+        !! Evaluate the model as called by FEAP.
+
+        ! Arguments
+        integer, intent(in) :: nsig, nh
+        real(dp), intent(in), dimension(nsig) :: eps
+        real(dp), intent(in), dimension(nh) :: h1
+        real(dp), intent(inout), dimension(nsig) :: sig
+        real(dp), intent(out), dimension(nh) :: h2
+        real(dp), intent(out), dimension(nsig, nsig) :: cmat
+
+        integer :: i
+
+        if (.not. allocated(pann_model)) then
+            print *, 'Error: PANN model not built. Call build() first.'
+            stop
+        end if
+
+        ! TODO: It would be better to include the order directly into
+        ! the dual number type to ensure thread safety.
+        call pann_model%eval(eps, sig, cmat, nsig, h1, h2, nh)
+
+    end subroutine eval
+
+    function get_nh() result(nh)
+        !! Get the number of history variables used by the PANN model.
+        !! This is required by FEAP.
+
+        ! Returns
+        integer :: nh
+            !! The number of history variables used by the PANN model.
+
+        if (.not. allocated(pann_model)) then
+            print *, 'Error: PANN model not built. Call build() first.'
+            stop
+        end if
+
+        nh = pann_model%nh()   ! Renamed from get_nh() to existing binding nh()
+    end function get_nh
+
+    function get_nsig() result(nsig)
+        !! Get the number of strain components used by the PANN model.
+        !! This is required by FEAP.
+
+        ! Returns
+        integer :: nsig
+            !! The number of strain components used by the PANN model.
+
+        if (.not. allocated(pann_model)) then
+            print *, 'Error: PANN model not built. Call build() first.'
+            stop
+        end if
+
+        nsig = pann_model%nsig()
+    end function get_nsig
+end module pannmate

@@ -1,0 +1,20 @@
+# https://just.systems
+set windows-shell := ["cmd.exe", "/c"]
+
+# <<<<<<<< CHANGE HERE: Specify the path to the `Display-PANN/shell_vuel` root.
+export SHELL_VUEL_DIR := "../../"
+# =============================================================================
+
+# Export the path to the projects abaqus_python directory to gain access to its
+# Abaqus python modules through the abaqus_v6.env file.
+export SHELL_VUEL_ABAQUS_PYTHON := SHELL_VUEL_DIR + "/abaqus_python"
+
+invocation_dir_native := invocation_directory_native()
+
+# The model uses built-in elements only, so CAE starts without amalgamating
+# a user subroutine.
+[doc("Start Abaqus/CAE from the invocation directory with `args` (e.g. noGUI=run_qois.py).")]
+abq-cae *args:
+    @echo Run Abaqus 2019x CAE: {{ args }}
+    cd /d {{ invocation_dir_native }} && \
+    abq2019 cae {{ args }}

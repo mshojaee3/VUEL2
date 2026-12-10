@@ -1,0 +1,9 @@
+! #:mute
+#! Specify the path to the `materials.json` file via -DMATERIALS_JSON=...
+
+#:if not defined('MATERIALS_JSON')
+#:stop "MATERIALS_JSON is not defined -- pass e.g., -DMATERIALS_JSON=\"'simulations/SemiCyl_VUEL/materials.json'\""
+#:endif
+
+#:set MATERIALS = materials_codegen.load_materials(MATERIALS_JSON)
+

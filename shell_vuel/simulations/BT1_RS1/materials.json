@@ -1,0 +1,6 @@
+{
+  "materials": [
+    { "slot": 1, "kind": 1, "file": "vuel_material_kind_1.json" },
+    { "slot": 2, "kind": 2, "file": "vuel_material_kind_2/model.json" }
+  ]
+}

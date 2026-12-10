@@ -1,0 +1,5 @@
+[[language]]
+name = "fortran"
+indent = { tab-width = 2, unit = "  " }
+# FYPP pre-processor files are added explicitly here.
+file-types = ["f", "for", "f90", "fypp"]

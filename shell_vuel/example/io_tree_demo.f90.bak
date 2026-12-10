@@ -1,0 +1,130 @@
+program io_tree_demo
+  !! Open a model tree and print what is in it -- the config block, the
+  !! flattened name of every tensor, and the shape each one loads at.
+  !!
+  !! Run from the project root, which is where `fpm run` starts:
+  !!     fpm run --example io_tree_demo
+  !!
+  !! The tree it reads is a small one written for this program: a 3 -> 4 -> 1
+  !! net beside a normalizer, with the weights numbered 0, 1, 2, ... in NumPy
+  !! order so that the row/column demonstration at the bottom can be checked
+  !! by eye. A real export has the same shape and hundreds of times the
+  !! numbers; the ones the tests read live under test/assets.
+  use kinds, only: wp
+  use io_tree, only: tree_t
+  implicit none
+
+  character(len=*), parameter :: PATH = 'example/assets/tree/model.json'
+
+  type(tree_t) :: tree
+  character(len=:), allocatable :: msg, mtype, activation, name
+  integer, allocatable :: width_sizes(:)
+  real(wp), allocatable :: a1(:), a2(:, :)
+  real(wp) :: h, cs
+  logical :: ok
+  integer :: i
+
+  call tree%open(PATH, ok, msg)
+  if (.not. ok) then
+    write (*, '(a)') msg
+    stop 1
+  end if
+
+  ! --- the config block ------------------------------------------------
+  write (*, '(a)') 'config:'
+  call tree%get('config/architecture/type', mtype, ok, msg)
+  call show('  type       = '//merge_str(mtype, msg, ok))
+  call tree%get('config/architecture/activation', activation, ok, msg)
+  call show('  activation = '//merge_str(activation, msg, ok))
+  call tree%get('config/h', h, ok, msg)
+  if (ok) then
+    write (*, '(a,es12.5)') '  h          = ', h
+  else
+    call show('  h          = '//msg)
+  end if
+  call tree%get('config/cs', cs, ok, msg)
+  if (ok) then
+    write (*, '(a,es12.5)') '  cs         = ', cs
+  else
+    call show('  cs         = '//msg)
+  end if
+  call tree%get('config/architecture/width_sizes', width_sizes, ok, msg)
+  if (ok) then
+    write (*, '(a,*(i0,1x))') '  widths     = ', width_sizes
+  else
+    call show('  widths     = '//msg)
+  end if
+
+  ! --- the tensors -----------------------------------------------------
+  write (*, '(/,a,i0,a)') 'arrays (', tree%n_arrays(), '):'
+  do i = 1, tree%n_arrays()
+    name = tree%array_name(i)
+
+    ! Rank is not in the manifest, so try rank 2 and fall back to rank 1.
+    call tree%load_array(name, a2, ok, msg)
+    if (ok) then
+      call show('  '//pad('('//itoa(size(a2, 1))//','//itoa(size(a2, 2))//')')//name)
+    else
+      call tree%load_array(name, a1, ok, msg)
+      if (ok) then
+        call show('  '//pad('('//itoa(size(a1))//',)')//name)
+      else
+        call show('  '//pad('<unreadable>')//name//' -- '//msg)
+      end if
+    end if
+  end do
+
+  ! --- how the ordering lands ------------------------------------------
+  !
+  ! The .npy files are C-ordered, and stdlib reads the buffer straight into
+  ! a Fortran array with the shape reversed. So a NumPy (n_in, n_out)
+  ! kernel arrives here already as (n_out, n_in) -- the layout linear_t
+  ! wants for `y = W x`, with no transpose anywhere.
+  call tree%load_array('model/modules/demo_net/layers/0/weight', a2, ok, msg)
+  if (ok) then
+    write (*, '(/,a,i0,a,i0,a)') 'layer 0 weight in Fortran: (', size(a2, 1), ',', &
+      size(a2, 2), ')'
+    write (*, '(a,es23.16,a)') '  w(1,1) = ', a2(1, 1), '   NumPy w[0,0]'
+    write (*, '(a,es23.16,a)') '  w(1,2) = ', a2(1, 2), '   NumPy w[1,0]'
+    write (*, '(a,es23.16,a)') '  w(2,1) = ', a2(2, 1), '   NumPy w[0,1]'
+  end if
+
+  ! --- a lookup that misses --------------------------------------------
+  write (*, '(/,a)') 'a name that is not there:'
+  call tree%load_array('model/modules/not_a_thing', a1, ok, msg)
+  write (*, '(a)') '  '//msg
+
+  call tree%close()
+
+contains
+
+  subroutine show(s)
+    character(len=*), intent(in) :: s
+    write (*, '(a)') s
+  end subroutine
+
+  function merge_str(a, b, ok) result(s)
+    character(len=*), intent(in) :: a, b
+    logical, intent(in) :: ok
+    character(len=:), allocatable :: s
+    if (ok) then
+      s = a
+    else
+      s = b
+    end if
+  end function
+
+  pure function pad(s) result(t)
+    character(len=*), intent(in) :: s
+    character(len=14) :: t
+    t = s
+  end function
+
+  pure function itoa(i) result(s)
+    integer, intent(in) :: i
+    character(len=:), allocatable :: s
+    character(len=32) :: buf
+    write (buf, '(i0)') i
+    s = trim(buf)
+  end function
+end program

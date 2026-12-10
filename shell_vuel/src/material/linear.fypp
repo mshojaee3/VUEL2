@@ -1,0 +1,134 @@
+#:include "materials_codegen.fypp"
+
+module material_linear
+  use material_base, only: wp, material_t
+  implicit none
+
+  type, extends(material_t) :: linear_shell_t
+    real(wp) :: emod, nu, kappaS
+  contains
+    procedure :: load => load_linear
+    procedure :: response => response_linear
+    procedure :: wave_speed => cd_linear
+    procedure :: c0_times => c0_times_linear
+  end type
+
+  ! Compile-time parameters, one block per linear slot in materials.json,
+  ! written in by fypp from materials_codegen.MATERIALS. Named rather than
+  ! inlined into load_linear's select case so a compiled listing or debugger
+  ! shows e.g. EMOD_SLOT_1, not an anonymous literal.
+#:for m in MATERIALS
+#:if m.kind == materials_codegen.MAT_LINEAR
+  real(wp), parameter :: EMOD_SLOT_${m.slot}$   = ${materials_codegen.f90_real(m.params['emod'])}$
+  real(wp), parameter :: NU_SLOT_${m.slot}$     = ${materials_codegen.f90_real(m.params['nu'])}$
+  real(wp), parameter :: RHO_SLOT_${m.slot}$    = ${materials_codegen.f90_real(m.params['rho'])}$
+  real(wp), parameter :: T_SLOT_${m.slot}$      = ${materials_codegen.f90_real(m.params['t'])}$
+  real(wp), parameter :: KAPPAS_SLOT_${m.slot}$ = ${materials_codegen.f90_real(m.params['kappas'])}$
+#:endif
+#:endfor
+
+contains
+
+  subroutine load_linear(self, slot, ok, msg)
+    !! Copy this slot's compile-time parameters (see above) into `self`.
+    !! No file I/O: the values were baked in by fypp from materials.json.
+    class(linear_shell_t), intent(inout) :: self
+    integer, intent(in) :: slot
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+    character(len=32) :: s
+
+    ok = .true. ; msg = ''
+    select case (slot)
+#:for m in MATERIALS
+#:if m.kind == materials_codegen.MAT_LINEAR
+    case (${m.slot}$)
+      self%emod   = EMOD_SLOT_${m.slot}$
+      self%nu     = NU_SLOT_${m.slot}$
+      self%rho    = RHO_SLOT_${m.slot}$
+      self%t      = T_SLOT_${m.slot}$
+      self%kappaS = KAPPAS_SLOT_${m.slot}$
+#:endif
+#:endfor
+    case default
+      ok = .false.
+      write(s, '(i0)') slot
+      msg = 'linear material has no compiled-in parameters for slot '//trim(s)
+      return
+    end select
+
+    self%nstatev = 0
+    call precompute_ABD(self)
+  end subroutine
+
+  subroutine precompute_ABD(self)
+    class(linear_shell_t), intent(inout) :: self
+    real(wp) :: emod, nu, t, G, C11, C12, C33, t3
+
+    ! plain copies, not pointers: `self` is not a TARGET, so its components
+    ! cannot be pointed at.
+    emod = self%emod
+    nu   = self%nu
+    t    = self%t
+
+    ! intermediate quantities
+    G   = emod / (2.0_wp * (1.0_wp + nu))
+    C11 = emod / (1.0_wp - nu * nu)
+    C12 = emod * nu / (1.0_wp - nu * nu)
+    C33 = G
+    t3  = t * t * t / 12.0_wp
+
+    ! section stiffness c0 (thickness integration done here); everything
+    ! outside the membrane, bending and shear blocks is zero
+    self%c0 = 0.0_wp
+    self%c0(1, 1:2) = [C11 * t, C12 * t]
+    self%c0(2, 1:2) = [C12 * t, C11 * t]
+    self%c0(3, 3)   = C33 * t
+    self%c0(4, 4:5) = [C11 * t3, C12 * t3]
+    self%c0(5, 4:5) = [C12 * t3, C11 * t3]
+    self%c0(6, 6)   = C33 * t3
+    self%c0(7, 7)   = self%kappaS * G * t
+    self%c0(8, 8)   = self%kappaS * G * t
+    self%gref = G
+  end subroutine
+
+  subroutine response_linear(self, eps, sv0, sv1, sig, dtime)
+    !! sig = c0 eps
+    class(linear_shell_t), intent(in) :: self
+    real(wp), intent(in) :: eps(8), sv0(:), dtime
+    real(wp), intent(inout) :: sv1(:)
+    real(wp), intent(out) :: sig(8)
+
+    call c0_times_linear(self, eps, sig)
+  end subroutine
+
+  subroutine c0_times_linear(self, x, y)
+    !! y = c0 x, with only the nonzero entries of c0 multiplied out.
+    class(linear_shell_t), intent(in) :: self
+    real(wp), intent(in) :: x(8)
+    real(wp), intent(out) :: y(8)
+
+    associate(c0 => self%c0)
+    ! membrane :  N = A e0
+    y(1) = c0(1,1) * x(1) + c0(1,2) * x(2)
+    y(2) = c0(2,1) * x(1) + c0(2,2) * x(2)
+    y(3) = c0(3,3) * x(3)
+    ! bending  :  M = D kappa
+    y(4) = c0(4,4) * x(4) + c0(4,5) * x(5)
+    y(5) = c0(5,4) * x(4) + c0(5,5) * x(5)
+    y(6) = c0(6,6) * x(6)
+    ! transverse shear :  Q = As gamma0
+    y(7) = c0(7,7) * x(7)
+    y(8) = c0(8,8) * x(8)
+    end associate
+  end subroutine
+
+  pure function cd_linear(self) result(c)
+    !! Plane-stress dilatational wave speed, as used for dtimeStable.
+    class(linear_shell_t), intent(in) :: self
+    real(wp) :: c
+    ! TODO: Consider making c a property of the material model so it only
+    ! has to be computed once in the beginning of the analysis.
+    c = sqrt(self%emod / (self%rho * (1.0_wp - self%nu * self%nu)))
+  end function
+end module

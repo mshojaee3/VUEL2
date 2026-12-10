@@ -1,0 +1,75 @@
+#:include "ad_config.fypp"
+module transform
+  !! Analytical transformations between the dimensional and the
+  !! nondimensional form of the shell section quantities.
+  !!
+  !! Generated once per value type a section law can carry, so the
+  !! encoding sits inside whatever differentiated expression the caller is
+  !! building and the chain rule carries it.
+  use kinds, only: wp
+  use forward_ad, only: operator(*), operator(/), &
+                        ${", ".join(T for T, _, _ in AD_TYPES)}$
+  implicit none
+  private
+  public :: nondimensionalize_gl_eps, ENCODE, DECODE
+
+  integer, parameter :: ENCODE = 0, DECODE = 1
+
+  interface nondimensionalize_gl_eps
+#:for SFX, _ in ALL_TYPES
+    module procedure :: nondimensionalize_gl_eps_${SFX}$
+#:endfor
+  end interface
+
+contains
+
+#:for SFX, TSPEC in ALL_TYPES
+  subroutine nondimensionalize_gl_eps_${SFX}$(eps, eps_out, t, mode)
+    !! Scale the generalized strains of a Mindlin-Reissner shell to their
+    !! nondimensional form, using the thickness as the characteristic
+    !! length.
+    !!
+    !! The section strain vector is
+    !!
+    !!     [eps11, eps22, gamma12, kappa11, kappa22, kappa12, gamma13, gamma23]
+    !!
+    !! (see `e8` in element/shell4_core.f90). Six of the eight entries are
+    !! already dimensionless; only the curvatures, entries 4:6, carry 1/length
+    !! and are the ones multiplied by `t`. This has to agree component for
+    !! component with the training-side `HyperelasticPANN.eps_nd`, which
+    !! scales the 0-based slice `eps[3:6]` -- a net trained on one convention
+    !! and evaluated with another is wrong without ever failing.
+    !!
+    !! `eps` and `eps_out` must be distinct arrays: `eps_out` is written
+    !! before `eps` is finished with.
+    ${TSPEC}$, intent(in) :: eps(8)
+    ${TSPEC}$, intent(out) :: eps_out(8)
+    real(wp), intent(in) :: t
+      !! Shell thickness, the characteristic length.
+    integer, intent(in) :: mode
+      !! `ENCODE` for dimensional -> nondimensional, `DECODE` for the
+      !! inverse.
+
+    eps_out = eps
+
+    select case (mode)
+    case (ENCODE)
+      eps_out(4:6) = eps(4:6)*t
+    case (DECODE)
+      eps_out(4:6) = eps(4:6)/t
+    case default
+      ! Unreachable: every call in this codebase passes the ENCODE/DECODE
+      ! constants above, so a value that hits here can only come from a
+      ! bug at the call site. `error stop` can't be used to guard against
+      ! that -- with this project's Abaqus/Intel-compiler combination it
+      ! pulls in a runtime symbol Abaqus's own Fortran runtime doesn't
+      ! export, which stops the whole subroutine DLL from loading, even
+      ! for jobs that never reach this line. Leaving `eps_out` as the
+      ! plain copy already made above is the safest fallback: dimensionally
+      ! wrong for entries 4:6, but at least not a wild pointer/crash.
+    end select
+
+  end subroutine
+
+#:endfor
+end module

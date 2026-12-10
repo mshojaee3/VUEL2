@@ -1,0 +1,749 @@
+#:include "ad_config.fypp"
+#! ============================================================================
+#! Template for the forward-mode AD package.
+#!
+#! The code for this package is inspired by some existing C++ and Fortran
+#! packages for automatic differentiation, specifically dnad
+#! (https://doi.org/10.1016/j.cpc.2012.12.025), and autodiff
+#! (https://github.com/autodiff/autodiff).
+#!
+#! Since Fortran offers only limited generic programming capabilities, the fypp
+#! preprocessor is used for the implementation of generic dual number types.
+#!
+#! Below, fypp is used for three things:
+#!   1. One module is generated per entry of AD_TYPES (see ad_config), with
+#!      T = the dual type            (e.g. dual2_n8)
+#!      B = type of its components   (e.g. type(dual1_n8))
+#!      N = its number of directions (e.g. 8)
+#!   2. Mixed dual/scalar routines are repeated for real(wp) and integer
+#!      scalars (suffix r and i)
+#!   3. The six comparison operators are generated from one body, as they
+#!      differ only in the symbol
+#!
+#! Procedures are private to their module, so every level uses the same names
+#! (add_dd, sin_d, ...); only the generic interfaces are public.
+#! ============================================================================
+#:set SCALARS = [("r", "real(wp)"), ("i", "integer")]
+#:set COMPARISONS = [("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">="), ("eq", "=="), ("ne", "/=")]
+!! forward_ad.f90 -- generated from forward_ad.fypp by fypp; do not edit.
+!!
+!! Vector-mode forward automatic differentiation with nested dual numbers.
+!! Generated types (order k, ndir directions):
+#:for T, k, N in AD_TYPES
+!!  ${T}$
+#:endfor
+!! dual<k>_n<ndir> has dual<k-1>_n<ndir> components, so the first-order rules
+!! below, nested k times, give k-th order derivatives.
+
+module ad_kernels
+    !! Real linear maps, the bottom of the recursion every dual level's
+    !! `affine` and `linmap` unwind to.
+    use kinds, only: wp
+    implicit none
+    private
+    public :: affine, linmap
+
+    interface affine; module procedure affine_r; end interface
+    interface linmap; module procedure linmap_r; end interface
+
+contains
+
+    pure subroutine affine_r(w, b, x, y)
+    !! y(1:n_out) = W x(1:n_in) + b. `x` and `y` must not alias.
+    !!
+    !! `contiguous`: the callers pass component sections of a dual array,
+    !! which are strided. Without it the loops below inherit that stride
+    !! and do not vectorise; with it the section is copied in and out,
+    !! which is O(n) against the matvec's O(n**2).
+    !!
+    !! Not inlined: Abaqus compiles the amalgamated single file, where the
+    !! compiler would otherwise inline this into its callers, and the
+    !! inlined matvec runs about 2.5 times slower than the call.
+!DIR$ ATTRIBUTES NOINLINE :: affine_r
+        real(wp), intent(in), contiguous :: w(:, :), b(:), x(:)
+        real(wp), intent(out), contiguous :: y(:)
+        integer :: i, j
+
+        do i = 1, size(w, 1)
+            y(i) = b(i)
+        end do
+        ! Column at a time: the inner index is the first index of w, so each
+        ! pass walks contiguous memory and vectorises over i.
+        do j = 1, size(w, 2)
+            do i = 1, size(w, 1)
+                y(i) = y(i) + w(i, j) * x(j)
+            end do
+        end do
+    end subroutine
+
+    pure subroutine linmap_r(w, x, y)
+    !! y(1:n_out) = W x(1:n_in). `x` and `y` must not alias. `contiguous`
+    !! and not inlined for the reasons given in affine_r.
+!DIR$ ATTRIBUTES NOINLINE :: linmap_r
+        real(wp), intent(in), contiguous :: w(:, :), x(:)
+        real(wp), intent(out), contiguous :: y(:)
+        integer :: i, j
+
+        do i = 1, size(w, 1)
+            y(i) = 0.0_wp
+        end do
+        do j = 1, size(w, 2)
+            do i = 1, size(w, 1)
+                y(i) = y(i) + w(i, j) * x(j)
+            end do
+        end do
+    end subroutine
+end module
+
+#:for T, k, N in AD_TYPES
+#:set B = "real(wp)" if k == 1 else "type({})".format(dual_name(k - 1, N))
+
+module ad_${T}$
+    use kinds, only: wp
+    use ad_kernels, only: affine, linmap
+#:if k > 1
+    use ad_${dual_name(k - 1, N)}$
+#:endif
+    implicit none
+    private
+
+    integer, parameter :: ndir = ${N}$ ! derivative directions of this type
+
+    !> x = v + sum_i d(i)*eps_i with eps_i * eps_j = 0
+    type, public :: ${T}$
+        ${B}$ :: v
+        !! value
+        ${B}$ :: d(ndir)
+        !! d(i) = derivative along seed direction i
+    end type
+
+    public :: ad_seed, ad_value, ad_grad, ad_jacobian
+#:if k >= 2
+    public :: ad_hess
+#:endif
+    public :: assignment(=), operator(+), operator(-), operator(*), operator(/), operator(**)
+    public :: operator(<), operator(<=), operator(>), operator(>=), operator(==), operator(/=)
+    public :: sin, cos, tan, exp, log, sqrt, sinh, cosh, tanh, asin, acos, atan, erf
+    public :: abs, max, min, sum, dot_product, matmul
+    public :: affine, linmap
+
+    interface assignment(=)
+        module procedure assign_r, assign_i
+    end interface
+    interface operator(+)
+        module procedure pos, add_dd, add_dr, add_rd, add_di, add_id
+    end interface
+    interface operator(-)
+        module procedure neg, sub_dd, sub_dr, sub_rd, sub_di, sub_id
+    end interface
+    interface operator(*)
+        module procedure mul_dd, mul_dr, mul_rd, mul_di, mul_id
+    end interface
+    interface operator(/)
+        module procedure div_dd, div_dr, div_rd, div_di, div_id
+    end interface
+    interface operator(**)
+        module procedure pow_di, pow_dr, pow_dd, pow_rd
+    end interface
+#:for NAME, OP in COMPARISONS
+    interface operator(${OP}$)
+        module procedure ${NAME}$_dd, ${NAME}$_dr, ${NAME}$_rd, ${NAME}$_di, ${NAME}$_id
+    end interface
+#:endfor
+
+    interface sin; module procedure sin_d; end interface
+    interface cos; module procedure cos_d; end interface
+    interface tan; module procedure tan_d; end interface
+    interface exp; module procedure exp_d; end interface
+    interface log; module procedure log_d; end interface
+    interface sqrt; module procedure sqrt_d; end interface
+    interface sinh; module procedure sinh_d; end interface
+    interface cosh; module procedure cosh_d; end interface
+    interface tanh; module procedure tanh_d; end interface
+    interface asin; module procedure asin_d; end interface
+    interface acos; module procedure acos_d; end interface
+    interface atan; module procedure atan_d; end interface
+    interface erf; module procedure erf_d; end interface
+    interface abs; module procedure abs_d; end interface
+    interface max
+        module procedure max_dd, max_dr, max_rd, max_di, max_id
+    end interface
+    interface min
+        module procedure min_dd, min_dr, min_rd, min_di, min_id
+    end interface
+    interface sum; module procedure sum_d; end interface
+    interface dot_product
+        module procedure dot_dd, dot_dr, dot_rd
+    end interface
+    interface matmul; module procedure matvec_rd; end interface
+    ! Extend the generics use-associated from the level below with this
+    ! level's specifics, so one name reaches every component type.
+    interface affine; module procedure affine_d; end interface
+    interface linmap; module procedure linmap_d; end interface
+
+    interface ad_seed; module procedure seed_d; end interface
+    interface ad_value; module procedure value_d; end interface
+    interface ad_grad; module procedure grad_d; end interface
+    interface ad_jacobian; module procedure jacobian_d; end interface
+#:if k >= 2
+    interface ad_hess; module procedure hess_d; end interface
+#:endif
+
+contains
+
+    ! =========================================================================
+    ! assignment
+    elemental subroutine assign_r(r, s)
+        type(${T}$), intent(out) :: r
+        real(wp), intent(in) :: s
+        r%v = s
+        r%d = 0.0_wp
+    end subroutine
+
+    elemental subroutine assign_i(r, s)
+        type(${T}$), intent(out) :: r
+        integer, intent(in) :: s
+        r = real(s, wp)
+    end subroutine
+
+    ! =========================================================================
+    ! dual-dual arithmetic
+    elemental function pos(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r = a
+    end function
+
+    elemental function neg(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = -a%v
+        r%d = -a%d
+    end function
+
+    elemental function add_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        r%v = a%v + b%v
+        r%d = a%d + b%d
+    end function
+
+    elemental function sub_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        r%v = a%v - b%v
+        r%d = a%d - b%d
+    end function
+
+    elemental function mul_dd(a, b) result(r)
+    !! product rule
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        r%v = a%v * b%v
+        r%d = a%d * b%v + a%v * b%d
+    end function
+
+    elemental function div_dd(a, b) result(r)
+    !! quotient rule, written as (a' - (a/b) b') / b
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        r%v = a%v / b%v
+        r%d = (a%d - r%v * b%d) / b%v
+    end function
+
+    ! =========================================================================
+    ! dual-scalar arithmetic
+#:for S, ST in SCALARS
+    ! --- scalar type ${ST}$
+    elemental function add_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        r%v = a%v + b
+        r%d = a%d
+    end function
+
+    elemental function add_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r%v = a + b%v
+        r%d = b%d
+    end function
+
+    elemental function sub_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        r%v = a%v - b
+        r%d = a%d
+    end function
+
+    elemental function sub_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r%v = a - b%v
+        r%d = -b%d
+    end function
+
+    elemental function mul_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        r%v = a%v * b
+        r%d = a%d * b
+    end function
+
+    elemental function mul_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r%v = a * b%v
+        r%d = a * b%d
+    end function
+
+    elemental function div_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        r%v = a%v / b
+        r%d = a%d / b
+    end function
+
+    elemental function div_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r%v = a / b%v
+        r%d = -(r%v / b%v) * b%d
+    end function
+
+    elemental function max_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        if (a%v >= b) then
+            r = a
+        else
+            r = b
+        end if
+    end function
+
+    elemental function max_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r = max_d${S}$(b, a)
+    end function
+
+    elemental function min_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        type(${T}$) :: r
+        if (a%v <= b) then
+            r = a
+        else
+            r = b
+        end if
+    end function
+
+    elemental function min_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r = min_d${S}$(b, a)
+    end function
+#:endfor
+
+    ! =========================================================================
+    ! powers
+    elemental function pow_di(a, n) result(r)
+        type(${T}$), intent(in) :: a
+        integer, intent(in) :: n
+        type(${T}$) :: r
+        ${B}$ :: t
+        if (n == 0) then
+            r = 1.0_wp
+        else
+            t = a%v**(n - 1)
+            r%v = t * a%v ! equivalent to a%v ** n
+            r%d = (n * t) * a%d
+        end if
+    end function
+
+    elemental function pow_dr(a, p) result(r)
+        type(${T}$), intent(in) :: a
+        real(wp), intent(in) :: p
+        type(${T}$) :: r
+        ${B}$ :: t
+        t = a%v**(p - 1.0_wp)
+        r%v = t * a%v ! equivalent to a%v ** p
+        r%d = (p * t) * a%d
+    end function
+
+    elemental function pow_dd(a, b) result(r)
+        !! a**b = exp(b*log(a)), requires a > 0
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        r = exp(b * log(a))
+    end function
+
+    elemental function pow_rd(a, b) result(r)
+        real(wp), intent(in) :: a
+        type(${T}$), intent(in) :: b
+        type(${T}$) :: r
+        r = exp(b * log(a))
+    end function
+
+    ! =========================================================================
+    ! elementary functions
+
+    ! Chain rule: r%v = f(a%v), r%d = f'(a%v) * a%d
+    ! When a%v is itself a dual number, f'(a%v) carries f'' (and higher order
+    ! derivatives) automatically.
+    elemental function sin_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = sin(a%v)
+        r%d = cos(a%v) * a%d
+    end function
+
+    elemental function cos_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = cos(a%v)
+        r%d = (-sin(a%v)) * a%d
+    end function
+
+    elemental function tan_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = tan(a%v)
+        r%d = (1.0_wp + r%v * r%v) * a%d
+    end function
+
+    elemental function exp_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = exp(a%v)
+        r%d = r%v * a%d
+    end function
+
+    elemental function log_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = log(a%v)
+        r%d = a%d / a%v
+    end function
+
+    elemental function sqrt_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = sqrt(a%v)
+        r%d = a%d / (2.0_wp * r%v)
+    end function
+
+    elemental function sinh_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = sinh(a%v)
+        r%d = cosh(a%v)*a%d
+    end function
+
+    elemental function cosh_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = cosh(a%v)
+        r%d = sinh(a%v)*a%d
+    end function
+
+    elemental function tanh_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = tanh(a%v)
+        r%d = (1.0_wp - r%v * r%v) * a%d
+    end function
+
+    elemental function asin_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = asin(a%v)
+        r%d = a%d/sqrt(1.0_wp - a%v*a%v)
+    end function
+
+    elemental function acos_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = acos(a%v)
+        r%d = -a%d/sqrt(1.0_wp - a%v*a%v)
+    end function
+
+    elemental function atan_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        r%v = atan(a%v)
+        r%d = a%d/(1.0_wp + a%v*a%v)
+    end function
+
+    elemental function erf_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        !! d/dx erf(x) = 2/sqrt(pi) * exp(-x**2)
+        real(wp), parameter :: two_over_sqrt_pi = 1.1283791670955126_wp
+        r%v = erf(a%v)
+        r%d = (two_over_sqrt_pi*exp(-a%v*a%v))*a%d
+    end function
+
+    ! =========================================================================
+    ! non-smooth functions
+    !
+    ! The branch is chosen by value. At a kink the derivative of that branch
+    ! is used.
+    elemental function abs_d(a) result(r)
+        type(${T}$), intent(in) :: a
+        type(${T}$) :: r
+        if (a%v >= 0.0_wp) then
+            r = a
+        else
+            r = -a
+        end if
+    end function
+
+    elemental function max_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        if (a%v >= b%v) then
+            r = a
+        else
+            r = b
+        endif
+    end function
+
+    elemental function min_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a, b
+        type(${T}$) :: r
+        if (a%v <= b%v) then
+            r = a
+        else
+            r = b
+        endif
+    end function
+
+    ! =========================================================================
+    ! comparisons (on values only)
+#:for NAME, OP in COMPARISONS
+    elemental logical function ${NAME}$_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a, b
+        r = a%v ${OP}$ b%v
+    end function
+#:for S, ST in SCALARS
+    elemental logical function ${NAME}$_d${S}$(a, b) result(r)
+        type(${T}$), intent(in) :: a
+        ${ST}$, intent(in) :: b
+        r = a%v ${OP}$ b
+    end function
+    elemental logical function ${NAME}$_${S}$d(a, b) result(r)
+        ${ST}$, intent(in) :: a
+        type(${T}$), intent(in) :: b
+        r = a ${OP}$ b%v
+    end function
+#:endfor
+#:endfor
+
+    ! =========================================================================
+    ! reductions, linear algebra
+
+    pure function sum_d(x) result(r)
+        type(${T}$), intent(in) :: x(:)
+        type(${T}$) :: r
+        integer :: i
+        r = 0.0_wp
+        do i = 1, size(x)
+            r%v = r%v + x(i)%v
+            r%d = r%d + x(i)%d
+        end do
+    end function
+
+    pure function dot_dd(a, b) result(r)
+        type(${T}$), intent(in) :: a(:), b(:)
+        type(${T}$) :: r
+        integer :: i
+        r = 0.0_wp
+        do i = 1, size(a)
+            r = r + a(i) * b(i)
+        end do
+    end function
+
+    pure function dot_rd(a, b) result(r)
+        real(wp), intent(in) :: a(:)
+        type(${T}$), intent(in) :: b(:)
+        type(${T}$) :: r
+        integer :: i
+        r = 0.0_wp
+        do i = 1, size(a)
+            r%v = r%v + a(i) * b(i)%v
+            r%d = r%d + a(i) * b(i)%d
+        end do
+    end function
+
+    pure function dot_dr(a, b) result(r)
+        type(${T}$), intent(in) :: a(:)
+        real(wp), intent(in) :: b(:)
+        type(${T}$) :: r
+        r = dot_rd(b, a)
+    end function
+
+    ! A dual is a module over the reals, so a real matrix acts on each
+    ! component independently,
+    !
+    !     W (x%v, x%d(1), ...) = (W x%v, W x%d(1), ...),
+    !
+    ! which unwinds to (1+ndir)**k real matvecs, each with unit stride in i.
+    ! The same map spelled as dual arithmetic over an array of ${T}$ is
+    ! neither contiguous nor vectorisable, and at order 2 builds a component
+    ! temporary per inner iteration.
+    !
+    ! `affine` and `linmap` are use-associated from the level below, so each
+    ! call here binds to the specific for ${B}$.
+    pure subroutine affine_d(w, b, x, y)
+    !! y(1:n_out) = W x(1:n_in) + b, for a real matrix and bias.
+    !!
+    !! The bias reaches the value component only, which is the one lane a
+    !! constant contributes to. `x` and `y` must not alias.
+        real(wp), intent(in) :: w(:, :), b(:)
+        type(${T}$), intent(in) :: x(:)
+        type(${T}$), intent(out) :: y(:)
+        integer :: i
+
+        call affine(w, b, x%v, y%v)
+        do i = 1, ndir
+            call linmap(w, x%d(i), y%d(i))
+        end do
+    end subroutine
+
+    pure subroutine linmap_d(w, x, y)
+    !! y(1:n_out) = W x(1:n_in). `x` and `y` must not alias.
+        real(wp), intent(in) :: w(:, :)
+        type(${T}$), intent(in) :: x(:)
+        type(${T}$), intent(out) :: y(:)
+        integer :: i
+
+        call linmap(w, x%v, y%v)
+        do i = 1, ndir
+            call linmap(w, x%d(i), y%d(i))
+        end do
+    end subroutine
+
+    pure function matvec_rd(A, x) result(r)
+        !! y = A*x for a real matrix A and a dual vector x
+        !! (e.g., a dense NN layer)
+        real(wp), intent(in) :: A(:, :)
+        type(${T}$), intent(in) :: x(:)
+        type(${T}$) :: r(size(A, 1))
+
+        call linmap(A, x, r)
+    end function
+
+    ! =========================================================================
+    ! seeding and extraction
+    !
+    ! Each level is handled by one step of recursion into the level below.
+    !
+    ! Independent variables: x(i) gets the unique tangent e_i at this level.
+    ! The components (value part) are seeded by the level below.
+    ! Inputs may be fewer than ndir; the unused directions stay zero.
+    subroutine seed_d(xd, x, ok)
+    !! Seed xd(i) with the value x(i) and the tangent e_i.
+    !!
+    !! Only the first n = min(size(xd), size(x), ndir) variables are seeded,
+    !! and the rest of xd stays zero. Anything short of size(xd) == size(x)
+    !! <= ndir is a bug at the call site rather than bad input data, so `ok`
+    !! reports it -- optional, because a caller that got the sizes from the
+    !! same place cannot trip it.
+        type(${T}$), intent(out) :: xd(:)
+        real(wp), intent(in) :: x(:)
+        logical, intent(out), optional :: ok
+#:if k > 1
+        ! Bounded by the dummy arguments, so this is an automatic array, not
+        ! a heap allocation -- the VUEL runs this from several threads.
+        ${B}$ :: components(min(size(xd), size(x), ndir))
+#:endif
+        integer :: i, n
+
+        if (present(ok)) ok = size(xd) == size(x) .and. size(x) <= ndir
+        n = min(size(xd), size(x), ndir)
+        xd = 0.0_wp
+#:if k == 1
+        xd(1:n)%v = x(1:n)
+#:else
+        call ad_seed(components, x(1:n))
+        xd(1:n)%v = components
+#:endif
+        do i = 1, n
+            xd(i)%d(i) = 1.0_wp
+        end do
+    end subroutine
+
+    elemental function value_d(y) result(r)
+    !! f
+        type(${T}$), intent(in) :: y
+        real(wp) :: r
+#:if k == 1
+        r = y%v
+#:else
+        r = ad_value(y%v)
+#:endif
+    end function
+
+    pure function grad_d(y) result(g)
+    !! df/dx(i)
+        type(${T}$), intent(in) :: y
+        real(wp) :: g(ndir)
+#:if k == 1
+        g = y%d
+#:else
+        g = ad_grad(y%v)
+#:endif
+    end function
+
+    pure function jacobian_d(y) result(J)
+    !! Jacobian of a vector-valued function: row i is the gradient of y(i)
+        type(${T}$), intent(in) :: y(:)
+        real(wp) :: J(size(y), ndir)
+        integer :: i
+        do i = 1, size(y)
+            J(i, :) = ad_grad(y(i))
+        end do
+    end function
+
+#:if k >= 2
+    pure function hess_d(y) result(h)
+        type(${T}$), intent(in) :: y
+        real(wp) :: h(ndir, ndir)
+#:if k == 2
+        integer :: j
+        do j = 1, ndir
+            h(:, j) = ad_grad(y%d(j))
+        end do
+#:else
+        h = ad_hess(y%v)
+#:endif
+
+    end function
+#:endif
+end module
+#:endfor
+
+module forward_ad
+    !! forward_ad: The module users import; re-exports all levels
+    !!   type(dual2_n8) :: xd(8)
+    !!   call ad_seed(xd, x)    ! independent variables
+    !!   y = f(xd)              ! evaluate
+    !!   ad_value(y), ad_grad(y), ad_hess(y), ad_jacobian(y(:))
+    use kinds
+#:for T, _, _ in AD_TYPES
+    use ad_${T}$
+#:endfor
+    implicit none
+end module

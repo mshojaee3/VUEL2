@@ -1,0 +1,40 @@
+#:mute
+#! ============================================================================
+#! Which concrete dual number types to generate
+#!
+#! Each entry (ndir, max_order) generates the types
+#!     dual1_n<ndir>, dual2_n<ndir>, ..., dual<max_order>_n<ndir>
+#! where dual<k>_n<ndir> carries ndir derivative directions and has
+#! dual<k-1>_n<ndir> components (dual1_n<ndir> has real(wp) components).
+#!
+#! Override on the command line, e.g.
+#!     fypp -DAD_REALIZATIONS="[(3, 3), (8, 2)]" ...
+#! ============================================================================
+#! Dual number realizations (<ndir>, <max_order>)
+#:set AD_REALIZATIONS = getvar("AD_REALIZATIONS", [(8, 2)])
+
+#! Naming convention for generated types
+#:set dual_name = lambda order, ndir: "dual{}_n{}".format(order, ndir)
+
+#! Flat list of (type name, order, ndir), e.g., ("dual2_n8", 2, 8)
+#:set AD_TYPES = [(dual_name(k, n), k, n) for n, kmax in AD_REALIZATIONS for k in range(1, kmax + 1)]
+
+#! (suffix, type spec) for real(wp) and every dual type.
+#! Loop over it to write one function body for all of them.
+#:set ALL_TYPES = [("real", "real(wp)")] + [(t, "type({})".format(t)) for t, _, _ in AD_TYPES]
+
+#! Macro function for declaring a generic interface.
+#!
+#! Use this for defining functions and subroutines that should be compatible
+#! with any number realization.
+#! E.g., ad_interface("f") declares a generic interface f whose specific
+#! procedures are f_real, f_dual1_n3, f_dual2_n3, ...
+#:def ad_interface(name)
+  interface ${name}$
+#:for SFX, _ in ALL_TYPES
+    module procedure ${name}$_${SFX}$
+#:endfor
+  end interface
+#:enddef
+
+#:endmute
