@@ -29,9 +29,90 @@ MAT_LINEAR = 1
 MAT_PANN_ND_GL_EPS = 2
 
 
+def _section(layers):
+    """Two-director section of layers listed bottom to top, each with t, emod, nu, rho,
+    optional kappas and soft. A hard block is a run of hard layers anchored at its stiffness
+    weighted centroid; a soft layer between two blocks carries the slopes a' = d/t, b' = 1 - a',
+    several in a row share d in series, an outer one has (1, 0). The reference surface is the
+    mid-thickness. Returns c0 (13 x 13), the rotary inertias (soft, hard) and the scalars."""
+    n = len(layers)
+    z = np.concatenate([[0.0], np.cumsum([l["t"] for l in layers])])
+    zn = 0.5 * z[-1]
+    soft = [bool(l.get("soft", False)) for l in layers]
+    ebar = [l["emod"] / (1.0 - l["nu"] ** 2) for l in layers]
+    g = [l["emod"] / (2.0 * (1.0 + l["nu"])) * l.get("kappas", 1.0) for l in layers]
+    blocks, k = [], 0
+    while k < n:
+        if soft[k]:
+            k += 1
+            continue
+        j = k
+        while j + 1 < n and not soft[j + 1]:
+            j += 1
+        ks = range(k, j + 1)
+        zm = sum(ebar[i] * layers[i]["t"] * 0.5 * (z[i] + z[i + 1]) for i in ks) / sum(
+            ebar[i] * layers[i]["t"] for i in ks)
+        blocks.append((k, j, zm))
+        k = j + 1
+    a0 = np.zeros(n)  # a at the bottom of each layer
+    da = np.zeros(n)  # slope a'
+    if not blocks:
+        da[:] = 1.0
+        a0 = z[:-1] - zn
+    for m, (k, j, zm) in enumerate(blocks):
+        a0[k:j + 1] = zm - zn
+        if m == 0:
+            for i in range(k):  # outer soft layers below
+                da[i] = 1.0
+            for i in range(k - 1, -1, -1):
+                a0[i] = (a0[i + 1] if i + 1 < n else 0.0) - da[i] * layers[i]["t"]
+        if m + 1 < len(blocks):
+            nk, nj, nzm = blocks[m + 1]
+            run = range(j + 1, nk)
+            w = sum(layers[i]["t"] / g[i] for i in run)
+            a = zm - zn
+            for i in run:
+                da[i] = (nzm - zm) / (g[i] * w)
+                a0[i] = a
+                a += da[i] * layers[i]["t"]
+        else:
+            for i in range(j + 1, n):  # outer soft layers above
+                da[i] = 1.0
+                a0[i] = (a0[i - 1] + da[i - 1] * layers[i - 1]["t"]) if i > j + 1 else zm - zn
+    gp, gw = np.polynomial.legendre.leggauss(3)
+    c = np.zeros((9, 9)); mass = np.zeros(3); s = np.zeros((2, 2)); gt = 0.0
+    for i, l in enumerate(layers):
+        q = np.array([[1, l["nu"], 0], [l["nu"], 1, 0], [0, 0, 0.5 * (1 - l["nu"])]]) * ebar[i]
+        t = l["t"]
+        for xi, w in zip(gp, gw):
+            zz = z[i] + 0.5 * t * (xi + 1)
+            aa = a0[i] + da[i] * (zz - z[i])
+            wv = np.array([1.0, aa, zz - zn - aa])
+            c += 0.5 * t * w * np.kron(np.outer(wv, wv), q)
+            mass += 0.5 * t * w * l["rho"] * wv ** 2
+        sl = np.array([da[i], 1.0 - da[i]])
+        s += g[i] * t * np.outer(sl, sl)
+        gt += g[i] / l.get("kappas", 1.0) * t
+    c0 = np.zeros((13, 13))
+    c0[:9, :9] = c
+    for i in range(2):
+        for j in range(2):
+            c0[9 + 2 * i:11 + 2 * i, 9 + 2 * j:11 + 2 * j] = s[i, j] * np.eye(2)
+    # the soft director of a section without soft layer, and the other way round, still needs a mass
+    rin = [mass[1] or mass[2], mass[2] or mass[1]]
+    e = max(range(n), key=lambda i: ebar[i])
+    return {
+        "c0": c0, "rin": rin, "t": float(z[-1]), "rho": float(mass[0] / z[-1]),
+        "gref": float(gt / z[-1]), "emod": layers[e]["emod"], "nu": layers[e]["nu"],
+        "kappas": layers[e].get("kappas", 1.0),
+        "cwave": float(max(np.sqrt(ebar[i] / layers[i]["rho"]) for i in range(n))),
+    }
+
+
 def _load_linear_params(path):
     data = json.loads(path.read_text())
-    return {k: data[k] for k in ("emod", "nu", "rho", "t", "kappas")}
+    layers = data.get("layers") or [{k: data[k] for k in ("t", "emod", "nu", "rho", "kappas")}]
+    return _section(layers)
 
 
 PANN_TYPE = "ml_nd_gl_eps_to_nd_pot"

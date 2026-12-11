@@ -1,6 +1,7 @@
 module test_material_linear
-  !! Unit tests for the linear (Kirchhoff-Love + Mindlin shear) shell section
-  !! law in src/material/linear.fypp.
+  !! Unit tests for the linear shell section law in src/material/linear.fypp. Slot 1 is
+  !! a single hard layer, whose 8 strains sit at IDX_HARD in the 13 of the section, with
+  !! the soft director idle; slot 3 is the layered sandwich of default_shell_sandwich.json.
   !!
   !! Every expected value is written out here from the closed form rather than
   !! taken from the implementation, so an index slip or a lost thickness factor
@@ -12,7 +13,7 @@ module test_material_linear
   !! reads a file at all, so there is nothing left to override per test; if
   !! default_shell_linear.json's values ever change, update these too.
   use testdrive, only: new_unittest, unittest_type, error_type, check, test_failed
-  use material_base, only: wp
+  use material_base, only: wp, nsec, IDX_HARD
   use material_linear, only: linear_shell_t
   implicit none
   private
@@ -27,6 +28,7 @@ module test_material_linear
   ! Relative tolerance: the section stiffnesses reach ~1e7, so an absolute
   ! threshold would be either meaningless or over-strict depending on the term.
   real(wp), parameter :: RTOL = 1.0e-9_wp
+  integer, parameter :: H(8) = IDX_HARD
 
 contains
 
@@ -45,20 +47,22 @@ contains
       new_unittest("response-leaves-statevars", test_response_leaves_statevars), &
       new_unittest("initial-stiffness", test_initial_stiffness), &
       new_unittest("c0-times", test_c0_times), &
-      new_unittest("wave-speed", test_wave_speed) &
+      new_unittest("wave-speed", test_wave_speed), &
+      new_unittest("sandwich-section", test_sandwich_section) &
       ]
   end subroutine
 
   ! --- tests ------------------------------------------------------------
 
   subroutine test_c0_times(error)
-    !! The sparse product equals the full one, so it misses no entry of c0.
+    !! The product with c0 is the full one.
     type(error_type), allocatable, intent(out) :: error
     type(linear_shell_t) :: m
-    real(wp), parameter :: X(8) = [1.0_wp, -2.0_wp, 3.0_wp, -5.0_wp, 7.0_wp, -11.0_wp, 13.0_wp, -17.0_wp]
-    real(wp) :: y(8)
+    real(wp), parameter :: X(nsec) = [1.0_wp, -2.0_wp, 3.0_wp, -5.0_wp, 7.0_wp, -11.0_wp, 13.0_wp, -17.0_wp, &
+                                      19.0_wp, -23.0_wp, 29.0_wp, -31.0_wp, 37.0_wp]
+    real(wp) :: y(nsec)
 
-    call make_mat(m, error)
+    call make_mat(m, error, 3)
     if (allocated(error)) return
     call m%c0_times(X, y)
     call check(error, maxval(abs(y - matmul(m%c0, X))) <= RTOL*maxval(abs(y)), .true., &
@@ -116,19 +120,19 @@ contains
     a11 = EMOD_R * T_R / (1.0_wp - NU_R * NU_R)
     d11 = a11 * T_R * T_R / 12.0_wp
 
-    call check(error, m%c0(1,1), a11, "A11", rel=.true., thr=RTOL)
+    call check(error, c8(m,1,1), a11, "A11", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(1,2), NU_R * a11, "A12", rel=.true., thr=RTOL)
+    call check(error, c8(m,1,2), NU_R * a11, "A12", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(3,3), g * T_R, "A66", rel=.true., thr=RTOL)
+    call check(error, c8(m,3,3), g * T_R, "A66", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(4,4), d11, "D11", rel=.true., thr=RTOL)
+    call check(error, c8(m,4,4), d11, "D11", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(4,5), NU_R * d11, "D12", rel=.true., thr=RTOL)
+    call check(error, c8(m,4,5), NU_R * d11, "D12", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(6,6), g * T_R**3 / 12.0_wp, "D66", rel=.true., thr=RTOL)
+    call check(error, c8(m,6,6), g * T_R**3 / 12.0_wp, "D66", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(7,7), KAPPAS_R * g * T_R, "Ashr", rel=.true., thr=RTOL)
+    call check(error, c8(m,7,7), KAPPAS_R * g * T_R, "Ashr", rel=.true., thr=RTOL)
     if (allocated(error)) return
     ! gref only feeds the drilling penalty, but a wrong value silently detunes it.
     call check(error, m%gref, g, "gref must be the shear modulus", rel=.true., thr=RTOL)
@@ -148,11 +152,11 @@ contains
 
     eps = 0.0_wp ; eps(1) = e
     sv0 = 0.0_wp ; sv1 = 0.0_wp
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
 
-    call check(error, sig(1), m%c0(1,1) * e, "N_xx", rel=.true., thr=RTOL)
+    call check(error, sig(1), c8(m,1,1) * e, "N_xx", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, sig(2), m%c0(1,2) * e, "N_yy (nu coupling)", rel=.true., thr=RTOL)
+    call check(error, sig(2), c8(m,1,2) * e, "N_yy (nu coupling)", rel=.true., thr=RTOL)
     if (allocated(error)) return
     do i = 3, 8
       call check(error, sig(i), 0.0_wp, "component "//itoa(i)//" must vanish for pure eps_xx", &
@@ -175,20 +179,20 @@ contains
 
     eps = 0.0_wp ; eps(4) = k ; eps(7) = gam
     sv0 = 0.0_wp ; sv1 = 0.0_wp
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
 
     do i = 1, 3
       call check(error, sig(i), 0.0_wp, "membrane component "//itoa(i)// &
                  " must vanish (no membrane-bending coupling)", thr=RTOL)
       if (allocated(error)) return
     end do
-    call check(error, sig(4), m%c0(4,4) * k, "M_xx", rel=.true., thr=RTOL)
+    call check(error, sig(4), c8(m,4,4) * k, "M_xx", rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, sig(5), m%c0(4,5) * k, "M_yy (nu coupling)", rel=.true., thr=RTOL)
+    call check(error, sig(5), c8(m,4,5) * k, "M_yy (nu coupling)", rel=.true., thr=RTOL)
     if (allocated(error)) return
     call check(error, sig(6), 0.0_wp, "M_xy", thr=RTOL)
     if (allocated(error)) return
-    call check(error, sig(7), m%c0(7,7) * gam, "Q_xz", rel=.true., thr=RTOL)
+    call check(error, sig(7), c8(m,7,7) * gam, "Q_xz", rel=.true., thr=RTOL)
     if (allocated(error)) return
     call check(error, sig(8), 0.0_wp, "Q_yz", thr=RTOL)
   end subroutine
@@ -208,16 +212,16 @@ contains
             2.0e-4_wp,  3.0e-4_wp, -1.0e-4_wp, &
             4.0e-4_wp, -6.0e-4_wp ]
     sv0 = 0.0_wp ; sv1 = 0.0_wp
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
 
-    ref(1) = m%c0(1,1) * eps(1) + m%c0(1,2) * eps(2)
-    ref(2) = m%c0(1,2) * eps(1) + m%c0(1,1) * eps(2)
-    ref(3) = m%c0(3,3) * eps(3)
-    ref(4) = m%c0(4,4) * eps(4) + m%c0(4,5) * eps(5)
-    ref(5) = m%c0(4,5) * eps(4) + m%c0(4,4) * eps(5)
-    ref(6) = m%c0(6,6) * eps(6)
-    ref(7) = m%c0(7,7) * eps(7)
-    ref(8) = m%c0(7,7) * eps(8)
+    ref(1) = c8(m,1,1) * eps(1) + c8(m,1,2) * eps(2)
+    ref(2) = c8(m,1,2) * eps(1) + c8(m,1,1) * eps(2)
+    ref(3) = c8(m,3,3) * eps(3)
+    ref(4) = c8(m,4,4) * eps(4) + c8(m,4,5) * eps(5)
+    ref(5) = c8(m,4,5) * eps(4) + c8(m,4,4) * eps(5)
+    ref(6) = c8(m,6,6) * eps(6)
+    ref(7) = c8(m,7,7) * eps(7)
+    ref(8) = c8(m,7,7) * eps(8)
 
     do i = 1, 8
       call check(error, sig(i), ref(i), "resultant "//itoa(i), rel=.true., thr=RTOL)
@@ -244,9 +248,9 @@ contains
     e2 = [-4.0e-4_wp, 8.0e-4_wp,  1.0e-3_wp, -3.0e-4_wp, &
            5.0e-4_wp, 2.0e-4_wp, -1.0e-4_wp, 6.0e-4_wp ]
 
-    call m%response(e1, sv0, sv1, s1, dt)
-    call m%response(e2, sv0, sv1, s2, dt)
-    call m%response(a * e1 + b * e2, sv0, sv1, sc, dt)
+    call resp(m, e1, sv0, sv1, s1, dt)
+    call resp(m, e2, sv0, sv1, s2, dt)
+    call resp(m, a * e1 + b * e2, sv0, sv1, sc, dt)
 
     do i = 1, 8
       call check(error, sc(i), a * s1(i) + b * s2(i), &
@@ -257,15 +261,15 @@ contains
     ! C(1,2) from a unit eps_yy vs C(2,1) from a unit eps_xx.
     e1 = 0.0_wp ; e1(1) = 1.0_wp
     e2 = 0.0_wp ; e2(2) = 1.0_wp
-    call m%response(e1, sv0, sv1, s1, dt)
-    call m%response(e2, sv0, sv1, s2, dt)
+    call resp(m, e1, sv0, sv1, s1, dt)
+    call resp(m, e2, sv0, sv1, s2, dt)
     call check(error, s1(2), s2(1), "membrane tangent is not symmetric", rel=.true., thr=RTOL)
     if (allocated(error)) return
 
     e1 = 0.0_wp ; e1(4) = 1.0_wp
     e2 = 0.0_wp ; e2(5) = 1.0_wp
-    call m%response(e1, sv0, sv1, s1, dt)
-    call m%response(e2, sv0, sv1, s2, dt)
+    call resp(m, e1, sv0, sv1, s1, dt)
+    call resp(m, e2, sv0, sv1, s2, dt)
     call check(error, s1(5), s2(4), "bending tangent is not symmetric", rel=.true., thr=RTOL)
   end subroutine
 
@@ -281,7 +285,7 @@ contains
 
     eps = 0.0_wp ; sv0 = 0.0_wp ; sv1 = 0.0_wp
     sig = 1.0_wp ! poison, so an untouched intent(out) would be caught
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
 
     do i = 1, 8
       call check(error, sig(i), 0.0_wp, "resultant "//itoa(i)//" must vanish at zero strain", &
@@ -305,7 +309,7 @@ contains
     eps = 1.0e-3_wp
     sv0 = [1.0_wp, 2.0_wp, 3.0_wp]
     sv1 = sentinel
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
 
     do i = 1, size(sv1)
       call check(error, sv1(i), sentinel(i), "state variable "//itoa(i)//" was modified", &
@@ -328,7 +332,7 @@ contains
 
     do j = 1, 8
       do i = j + 1, 8
-        call check(error, m%c0(i, j), m%c0(j, i), &
+        call check(error, c8(m, i, j), c8(m, j, i), &
                    "c0("//itoa(i)//","//itoa(j)//") is not symmetric", thr=0.0_wp)
         if (allocated(error)) return
       end do
@@ -338,8 +342,8 @@ contains
             2.0e-4_wp,  3.0e-4_wp, -1.0e-4_wp, &
             4.0e-4_wp, -6.0e-4_wp ]
     sv0 = 0.0_wp ; sv1 = 0.0_wp
-    call m%response(eps, sv0, sv1, sig, 1.0e-7_wp)
-    c0eps = matmul(m%c0, eps)
+    call resp(m, eps, sv0, sv1, sig, 1.0e-7_wp)
+    c0eps = matmul(c8m(m), eps)
 
     do i = 1, 8
       call check(error, c0eps(i), sig(i), "c0*eps disagrees with the response in "// &
@@ -364,29 +368,98 @@ contains
     call check(error, c > 0.0_wp, .true., "wave speed must be positive")
     if (allocated(error)) return
 
-    ! Halving the density must raise the speed by sqrt(2): a thickness or
-    ! stiffness factor sneaking into cd_linear would break this ratio. load()
-    ! has no override mechanism any more (parameters are compile-time), so
-    ! this mutates the loaded instance directly -- cd_linear only reads
-    ! self%emod/rho/nu, so this exercises exactly the same formula.
-    m%rho = 0.5_wp * RHO_R
-    c_half = m%wave_speed()
-    call check(error, c_half, sqrt(2.0_wp) * c, "wave speed must scale as 1/sqrt(rho)", &
-               rel=.true., thr=RTOL)
+    call make_mat(m, error, 3)
+    if (allocated(error)) return
+    ! The stiffest layer of the sandwich
+    call check(error, m%wave_speed(), sqrt(2.0685e7_wp / (1.0e3_wp * (1.0_wp - NU_R * NU_R))), &
+               "wave speed of the sandwich", rel=.true., thr=RTOL)
   end subroutine
 
   ! --- helpers ----------------------------------------------------------
 
-  subroutine make_mat(m, error)
-    !! Load `m` from the one compiled-in linear slot (1). Sets `error` if
+  subroutine make_mat(m, error, slot)
+    !! Load `m` from a compiled-in linear slot, 1 by default. Sets `error` if
     !! the load itself fails, so the caller can bail out before touching `m`.
     type(linear_shell_t), intent(out) :: m
     type(error_type), allocatable, intent(out) :: error
+    integer, intent(in), optional :: slot
     character(len=:), allocatable :: msg
     logical :: ok
+    integer :: s
 
-    call m%load(1, ok, msg)
-    if (.not. ok) call test_failed(error, "load failed on the compiled-in slot 1: "//trim(msg))
+    s = 1
+    if (present(slot)) s = slot
+    call m%load(s, ok, msg)
+    if (.not. ok) call test_failed(error, "load failed on the compiled-in slot: "//trim(msg))
+  end subroutine
+
+  pure function c8(m, i, j) result(c)
+    !! Entry of c0 in the 8 strains of a single director shell.
+    type(linear_shell_t), intent(in) :: m
+    integer, intent(in) :: i, j
+    real(wp) :: c
+
+    c = m%c0(H(i), H(j))
+  end function
+
+  pure function c8m(m) result(c)
+    type(linear_shell_t), intent(in) :: m
+    real(wp) :: c(8, 8)
+
+    c = m%c0(H, H)
+  end function
+
+  subroutine resp(m, eps8, sv0, sv1, sig8, dtime)
+    !! The response to the 8 strains of a single director shell, with every other
+    !! strain zero. The soft director must stay without resultants.
+    type(linear_shell_t), intent(in) :: m
+    real(wp), intent(in) :: eps8(8), sv0(:), dtime
+    real(wp), intent(inout) :: sv1(:)
+    real(wp), intent(out) :: sig8(8)
+    real(wp) :: eps(nsec), sig(nsec)
+    logical :: idle(nsec)
+
+    eps = 0.0_wp
+    eps(H) = eps8
+    call m%response(eps, sv0, sv1, sig, dtime)
+    sig8 = sig(H)
+    idle = .true.
+    idle(H) = .false.
+    if (any(idle .and. sig /= 0.0_wp)) sig8 = huge(1.0_wp)
+  end subroutine
+
+  subroutine test_sandwich_section(error)
+    !! Slot 3: layers 1 and 5 of 6 are soft. The totals come from the layers: membrane
+    !! stiffness, thickness, mean density and the symmetry and signs of c0.
+    type(error_type), allocatable, intent(out) :: error
+    type(linear_shell_t) :: m
+    real(wp), parameter :: EH = 2.0685e7_wp, ES = 2.0685e5_wp, TH = 0.006_wp, TS = 0.004_wp
+    real(wp) :: a11
+    integer :: i, j
+
+    call make_mat(m, error, 3)
+    if (allocated(error)) return
+    a11 = (4.0_wp*EH*TH + 2.0_wp*ES*TS)/(1.0_wp - NU_R*NU_R)
+    call check(error, m%c0(1, 1), a11, "A11 of the layers", rel=.true., thr=RTOL)
+    if (allocated(error)) return
+    call check(error, m%c0(1, 2), NU_R*a11, "A12 of the layers", rel=.true., thr=RTOL)
+    if (allocated(error)) return
+    call check(error, m%t, 4.0_wp*TH + 2.0_wp*TS, "thickness", rel=.true., thr=RTOL)
+    if (allocated(error)) return
+    call check(error, m%rho*m%t, 4.0_wp*TH*1.0e3_wp + 2.0_wp*TS*500.0_wp, "mass per area", rel=.true., thr=RTOL)
+    if (allocated(error)) return
+    call check(error, all(m%rinertia > 0.0_wp), .true., "rotary inertias")
+    if (allocated(error)) return
+    do j = 1, nsec
+      call check(error, m%c0(j, j) > 0.0_wp, .true., "the diagonal of c0 is not positive")
+      if (allocated(error)) return
+      do i = j + 1, nsec
+        call check(error, m%c0(i, j), m%c0(j, i), "c0 is not symmetric", thr=0.0_wp)
+        if (allocated(error)) return
+      end do
+    end do
+    ! The shear of the two directors couples only through the soft layers
+    call check(error, abs(m%c0(10, 12)) > 0.0_wp, .true., "the directors do not couple")
   end subroutine
 
   pure function itoa(i) result(s)

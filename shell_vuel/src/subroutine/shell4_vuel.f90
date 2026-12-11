@@ -10,7 +10,10 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
                 jdltyp,adlmag)
   !
   !=======================================================================
-  !  Abaqus/Explicit user element: a 4-node total-Lagrangian director shell.
+  !  Abaqus/Explicit user element: a 4-node total-Lagrangian shell with two directors.
+  !
+  !  The element has 8 Abaqus nodes: the corner nodes 1:4 carry u and the rotation of the hard
+  !  director (dofs 1:6), the companion nodes 5:8 the rotation of the soft one (dofs 1:3).
   !
   !  This routine adapts Abaqus's arrays to the element. Per element it
   !  reads the nodal coordinates, displacements, their increments and the
@@ -29,23 +32,21 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
                            nsvars_required, nsv_per_ip, nIP, kMatSlot, kStateIntervals, CWAVE_SAFETY, DAMP_BETA, &
                            jMassCalc, jIntForceAndDtStable, &
                            iElIe, jExternForce, nFlags, nElEnergy, iOpCode, &
-                           nNodes, nDofNode, nDofElem, nDimSpace
+                           nNodes, nDofNode, nDofElem, nDimSpace, nDir, ABQ_DOF
   use element_shell4_output, only: n_intervals, output_now, output_store
 
   implicit none
 
   ! Arguments
-  ! The nodal arrays are declared as (nblock, nDofNode, nNodes): the same
-  ! memory as Abaqus's (nblock, ndofel) with DOF nDofNode*(node-1)+i. That
-  ! needs nnode, ndofel and mcrd to match, which is checked first below.
+  ! The element's dofs are gathered from Abaqus's (nblock, ndofel) with ABQ_DOF. That needs
+  ! nnode, ndofel and mcrd to match, which is checked first below.
   integer, intent(in) :: nblock, ndofel, nsvars, nprops, njprops, mcrd, &
                          nnode, jtype, kstep, kinc, npredef, jdltyp
   real(wp), intent(in) :: dtimeCur, dtimePrev, period
   real(wp), intent(in) :: props(nprops)
   integer, intent(in) :: jprops(njprops)
-  real(wp), intent(in) :: coords(nblock, nNodes, nDimSpace)
-  real(wp), intent(in) :: u(nblock, nDofNode, nNodes), du(nblock, nDofNode, nNodes), &
-                          v(nblock, nDofNode, nNodes), a(nblock, nDofNode, nNodes)
+  real(wp), intent(in) :: coords(nblock, nnode, nDimSpace)
+  real(wp), intent(in) :: u(nblock, ndofel), du(nblock, ndofel), v(nblock, ndofel), a(nblock, ndofel)
   integer, intent(in) :: jElem(nblock)
   real(wp), intent(in) :: adlmag(nblock)
   real(wp), intent(in) :: predef(nblock,nnode,npredef,2)
@@ -53,18 +54,17 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
   real(wp), intent(in) :: dMassScaleFactor(nblock)
   real(wp), intent(in) :: time(2)
 
-  real(wp), intent(out) :: rhs(nblock, nDofNode, nNodes), &
-                           amass(nblock, nDofNode, nNodes, nDofNode, nNodes), &
+  real(wp), intent(out) :: rhs(nblock, ndofel), amass(nblock, ndofel, ndofel), &
                            dtimeStable(nblock), energy(nblock,nElEnergy)
   real(wp), intent(inout) :: svars(nblock,nsvars)
 
   ! Subroutine-internal variables
-  integer :: kblock, i, node
+  integer :: kblock, i, k, node
 
   class(material_t), pointer :: mat
   real(wp) :: thick, rho
   real(wp) :: area, char_len, c_wave, e_int
-  real(wp) :: m_trans, m_rot
+  real(wp) :: m_trans, m_rot(nDir)
   real(wp) :: m_node(nDofNode)
 
   real(wp) :: x_ref_glob(nDimSpace, nNodes)
@@ -77,8 +77,8 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
   logical :: ok
   character(len=32) :: elem_id_str
 
-  if (nnode .ne. nNodes .or. ndofel .ne. nDofElem .or. mcrd .ne. nDimSpace) then
-     call fatal('VUEL: the element needs 4 nodes, 24 DOFs and 3 coordinates')
+  if (nnode .ne. 2*nNodes .or. ndofel .ne. nDofElem .or. mcrd .ne. nDimSpace) then
+     call fatal('VUEL: the element needs 8 nodes, 36 DOFs and 3 coordinates')
      return
   end if
 
@@ -123,12 +123,10 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
            call fatal('VUEL: element '//trim(elem_id_str)//' has zero area')
            return
         end if
-        call lumped_nodal_mass(rho, thick, x_ref_glob, area, m_trans, m_rot)
-        m_node = [m_trans, m_trans, m_trans, m_rot, m_rot, m_rot]
-        do node = 1, nNodes
-           do i = 1, nDofNode
-              amass(kblock, i, node, i, node) = m_node(i)
-           end do
+        call lumped_nodal_mass(rho, thick, mat%rinertia, x_ref_glob, area, m_trans, m_rot)
+        m_node = [m_trans, m_trans, m_trans, (m_rot(2), i = 1, 3), (m_rot(1), i = 1, 3)]
+        do k = 1, nDofElem
+           amass(kblock, ABQ_DOF(k), ABQ_DOF(k)) = m_node(mod(k-1, nDofNode) + 1)
         end do
      end do
   
@@ -145,9 +143,9 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
         do node = 1, nNodes
            x_ref_glob(:, node) = coords(kblock, node, :)
         end do
-        u_glob = u(kblock, :, :)
-        du_glob = du(kblock, :, :)
-        v_glob = v(kblock, :, :)
+        u_glob = reshape(u(kblock, ABQ_DOF), [nDofNode, nNodes])
+        du_glob = reshape(du(kblock, ABQ_DOF), [nDofNode, nNodes])
+        v_glob = reshape(v(kblock, ABQ_DOF), [nDofNode, nNodes])
 
         call shell4_force(x_ref_glob, u_glob, du_glob, v_glob, mat, svars(kblock, :), dtimeCur, kinc, DAMP_BETA, &
                           f_glob, e_int, char_len, ok, work)
@@ -156,11 +154,11 @@ subroutine vuel(nblock,rhs,amass,dtimeStable,svars,nsvars, &
 
         energy(kblock, :) = 0.0_wp
         if (ok) then
-           rhs(kblock, :, :) = f_glob
+           rhs(kblock, ABQ_DOF) = reshape(f_glob, [nDofElem])
            energy(kblock, iElIe) = e_int
            dtimeStable(kblock) = CWAVE_SAFETY*char_len/c_wave
         else
-           rhs(kblock, :, :) = 0.0_wp
+           rhs(kblock, :) = 0.0_wp
            dtimeStable(kblock) = 0.0_wp
         end if
      end do

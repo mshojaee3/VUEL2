@@ -20,6 +20,7 @@ program bench_pann
   use, intrinsic :: iso_fortran_env, only: int64, real64
   use, intrinsic :: iso_c_binding, only: c_int
   use kinds, only: wp
+  use material_base, only: nsec, IDX_HARD
   use forward_ad, only: dual1_n8, dual2_n8, ad_seed, ad_value, ad_grad, &
                         assignment(=)
   use material_pann_nd_gl_eps_to_nd_pot, only: pann_nd_gl_eps_to_nd_pot_shell_t
@@ -89,7 +90,7 @@ contains
     type(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: m
     real(real64), intent(out) :: t_val, t_grd, t_hes, t_rsp
 
-    real(wp) :: x(N_EPS), g(N_EPS), h(N_EPS, N_EPS), sig(N_EPS)
+    real(wp) :: x(N_EPS), g(N_EPS), h(N_EPS, N_EPS), xs(nsec), sig(nsec)
     real(wp) :: v, sink
     real(wp) :: sv0(1), sv1(1)
     real(wp) :: yr(m%net%n_out())
@@ -138,7 +139,9 @@ contains
     call tic()
     do i = 1, NCALL
       x(1) = 0.01_wp + 1.0e-9_wp*real(i, wp)
-      call m%response(x, sv0, sv1, sig, 0.0_wp)
+      xs = 0.0_wp
+      xs(IDX_HARD) = x
+      call m%response(xs, sv0, sv1, sig, 0.0_wp)
       sink = sink + sig(1)
     end do
     t_rsp = toc()/NCALL

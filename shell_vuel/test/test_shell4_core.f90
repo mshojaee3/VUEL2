@@ -1,13 +1,14 @@
 module test_shell4_core
   !! Unit tests for src/element/shell4_core.fypp: the update of the nodal
-  !! rotations, and the strains and forces of the element, with the linear
-  !! material of slot 1. Equation numbers refer to the element documentation.
+  !! rotations, and the strains and forces of the element with its two directors, with the
+  !! linear sandwich section of slot 3 (slot 1 has a hard director only). Equation numbers
+  !! refer to the element documentation.
   use testdrive, only: new_unittest, unittest_type, error_type, check, test_failed
   use kinds, only: wp
   use material_linear, only: linear_shell_t
   use element_shell4_core, only: update_rotations, shell4_force, shell4_work_t, nsvars_required, &
-                                 nsv_per_ip, nIP, nEps, nNodes, nDofNode, nDimSpace, DRILL_SCALE, &
-                                 lumped_nodal_mass, rotary_scale, quad_area, DAMP_TRANS, DAMP_ROT
+                                 nsv_per_ip, nIP, nEps, nNodes, nDofNode, nDimSpace, nDir, iRot, DRILL_SCALE, &
+                                 lumped_nodal_mass, rotary_scale, quad_area, DAMP_TRANS, DAMP_ROT, CWAVE_SAFETY
   implicit none
   private
   public :: collect_shell4_core
@@ -66,7 +67,8 @@ contains
       new_unittest("mass-against-the-note", test_mass_against_the_note), &
       new_unittest("mass-characteristic-length", test_mass_characteristic_length), &
       new_unittest("mass-scale-limits", test_mass_scale_limits), &
-      new_unittest("mass-in-the-damping", test_mass_in_the_damping) &
+      new_unittest("mass-in-the-damping", test_mass_in_the_damping), &
+      new_unittest("stable-time-step", test_stable_time_step) &
       ]
   end subroutine
 
@@ -74,7 +76,7 @@ contains
     !! Zero increments leave the zero state, the initial R = I, unchanged, also
     !! in an increment that re-orthonormalizes.
     type(error_type), allocatable, intent(out) :: error
-    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes)
+    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes, nDir)
 
     du = 0.0_wp
     rbar = 0.0_wp
@@ -88,7 +90,7 @@ contains
   subroutine test_rotation_from_the_left(error)
     !! Two increments about different axes compose as exp(dphi2) exp(dphi1).
     type(error_type), allocatable, intent(out) :: error
-    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes)
+    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes, nDir)
     real(wp) :: dphi1(nDimSpace), dphi2(nDimSpace), expected(nDimSpace, nDimSpace)
 
     dphi1 = [0.3_wp, 0.0_wp, 0.0_wp]
@@ -100,12 +102,14 @@ contains
     call update_rotations(du, 2, rbar)
 
     expected = matmul(rotation(dphi2), rotation(dphi1))
-    call check(error, maxval(abs(identity() + rbar(:, :, 1) - expected)) < TOL_EXACT, .true., &
+    call check(error, maxval(abs(identity() + rbar(:, :, 1, 2) - expected)) < TOL_EXACT, .true., &
                "rotations are not composed from the left")
+    if (allocated(error)) return
+    call check(error, all(rbar(:, :, :, 1) == rbar(:, :, :, 2)), .true., "the directors differ for one increment")
     if (allocated(error)) return
     ! The order matters, so the check above tells left from right
     expected = matmul(rotation(dphi1), rotation(dphi2))
-    call check(error, maxval(abs(identity() + rbar(:, :, 1) - expected)) > 1.0e-3_wp, .true., &
+    call check(error, maxval(abs(identity() + rbar(:, :, 1, 2) - expected)) > 1.0e-3_wp, .true., &
                "test increments commute")
   end subroutine
 
@@ -114,36 +118,41 @@ contains
     type(error_type), allocatable, intent(out) :: error
     real(wp), parameter :: ANGLES(6) = [1.0e-6_wp, 1.0e-3_wp, 0.9e-2_wp, 1.1e-2_wp, 0.1_wp, 2.0_wp]
     real(wp), parameter :: AXIS(nDimSpace) = [2.0_wp, -1.0_wp, 2.0_wp]/3.0_wp
-    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes)
+    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes, nDir)
     integer :: i
 
     do i = 1, size(ANGLES)
       rbar = 0.0_wp
       call set_increment(du, ANGLES(i)*AXIS)
       call update_rotations(du, 1, rbar)
-      call check(error, maxval(abs(identity() + rbar(:, :, 1) - rotation(ANGLES(i)*AXIS))) < TOL_EXACT, &
+      call check(error, maxval(abs(identity() + rbar(:, :, 1, 2) - rotation(ANGLES(i)*AXIS))) < TOL_EXACT, &
                  .true., "wrong rotation for this angle")
       if (allocated(error)) return
     end do
   end subroutine
 
   subroutine test_rotation_independent_nodes(error)
-    !! Each node takes its own increment, from components 4:6 of du.
+    !! Each node and each director takes its own increment, from components 4:6 (hard)
+    !! and 7:9 (soft) of du.
     type(error_type), allocatable, intent(out) :: error
-    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes), dphi(nDimSpace)
-    integer :: node
+    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes, nDir), dphi(nDimSpace)
+    integer :: node, k
 
     du = 100.0_wp
     do node = 1, nNodes
-      du(4:6, node) = real(node, wp)*[0.01_wp, -0.02_wp, 0.03_wp]
+      do k = 1, nDir
+        du(iRot(k):iRot(k)+2, node) = real(node + 4*k, wp)*[0.01_wp, -0.02_wp, 0.03_wp]
+      end do
     end do
     rbar = 0.0_wp
     call update_rotations(du, 1, rbar)
     do node = 1, nNodes
-      dphi = du(4:6, node)
-      call check(error, maxval(abs(identity() + rbar(:, :, node) - rotation(dphi))) < TOL_EXACT, &
-                 .true., "wrong rotation at this node")
-      if (allocated(error)) return
+      do k = 1, nDir
+        dphi = du(iRot(k):iRot(k)+2, node)
+        call check(error, maxval(abs(identity() + rbar(:, :, node, k) - rotation(dphi))) < TOL_EXACT, &
+                   .true., "wrong rotation at this node")
+        if (allocated(error)) return
+      end do
     end do
   end subroutine
 
@@ -152,13 +161,15 @@ contains
     !! second order by one.
     type(error_type), allocatable, intent(out) :: error
     real(wp), parameter :: ERR = 1.0e-3_wp
-    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes), before(nDimSpace, nDimSpace, nNodes)
+    real(wp) :: du(nDofNode, nNodes), rbar(nDimSpace, nDimSpace, nNodes, nDir), before(nDimSpace, nDimSpace, nNodes, nDir)
     real(wp) :: r(nDimSpace, nDimSpace)
-    integer :: node
+    integer :: node, k
 
     du = 0.0_wp
-    do node = 1, nNodes
-      rbar(:, :, node) = rotation([0.4_wp, -0.2_wp, 0.5_wp]) - identity() + ERR*identity()
+    do k = 1, nDir
+      do node = 1, nNodes
+        rbar(:, :, node, k) = rotation([0.4_wp, -0.2_wp, 0.5_wp]) - identity() + ERR*identity()
+      end do
     end do
     before = rbar
 
@@ -166,15 +177,17 @@ contains
     call check(error, all(rbar == before), .true., &
                "the state was corrected in an increment without correction")
     if (allocated(error)) return
-    r = identity() + rbar(:, :, 1)
+    r = identity() + rbar(:, :, 1, 1)
     call check(error, defect(r) > ERR, .true., "test state has no orthogonality error")
     if (allocated(error)) return
 
     call update_rotations(du, 1000, rbar)
-    do node = 1, nNodes
-      r = identity() + rbar(:, :, node)
-      call check(error, defect(r) < 10.0_wp*ERR*ERR, .true., "orthogonality error was not reduced")
-      if (allocated(error)) return
+    do k = 1, nDir
+      do node = 1, nNodes
+        r = identity() + rbar(:, :, node, k)
+        call check(error, defect(r) < 10.0_wp*ERR*ERR, .true., "orthogonality error was not reduced")
+        if (allocated(error)) return
+      end do
     end do
   end subroutine
 
@@ -205,7 +218,7 @@ contains
   end subroutine
 
   subroutine test_element_ignores_du_at_kinc_0(error)
-    !! At kinc = 0, Abaqus can pass unrelated values in du(4:6), such as 1 or the
+    !! At kinc = 0, Abaqus can pass unrelated values in du(4:9), such as 1 or the
     !! coordinates of the centre of mass. The rotations and the strains stay zero.
     type(error_type), allocatable, intent(out) :: error
     type(linear_shell_t) :: m
@@ -218,7 +231,8 @@ contains
     u = 0.0_wp
     du = 0.0_wp
     du(4:6, 1) = [0.0_wp, -0.61474_wp, 1.524_wp]
-    du(4:6, 2:) = 1.0_wp
+    du(7:9, 1) = [0.3_wp, 0.2_wp, -1.1_wp]
+    du(4:9, 2:) = 1.0_wp
     call element(quad(warped=.false.), u, du, m, sv, 0, f, e, error)
     if (allocated(error)) return
     call check(error, maxval(abs(sv)), 0.0_wp, "the state changes at kinc = 0")
@@ -302,6 +316,9 @@ contains
       call check(error, maxval(abs(f_rigid(4:6, node) - matmul(q, f(4:6, node)))) < tol, .true., &
                  "rigid motion does not just rotate the moments")
       if (allocated(error)) return
+      call check(error, maxval(abs(f_rigid(7:9, node) - matmul(q, f(7:9, node)))) < tol, .true., &
+                 "rigid motion does not just rotate the moments of the soft director")
+      if (allocated(error)) return
     end do
   end subroutine
 
@@ -329,7 +346,7 @@ contains
       do node = 1, nNodes
         x = x_ref(:, node) + u(1:3, node)
         net_f = net_f + f(1:3, node)
-        net_m = net_m + cross(x, f(1:3, node)) + f(4:6, node)
+        net_m = net_m + cross(x, f(1:3, node)) + f(4:6, node) + f(7:9, node)
       end do
       tol = TOL_STRAIN*maxval(abs(f))
       call check(error, maxval(abs(net_f)) < tol, .true., "the net force does not vanish")
@@ -349,7 +366,7 @@ contains
     real(wp) :: f_drill(nDofNode, nNodes), e_drill
     real(wp) :: normal(nDimSpace), d_node(nDimSpace), q(nDimSpace, nDimSpace), e
     real(wp), allocatable :: sv(:)
-    integer :: node
+    integer :: node, k
 
     call make_mat(m, error)
     if (allocated(error)) return
@@ -362,24 +379,27 @@ contains
     if (allocated(error)) return
     call drilling_of_the_note(m, x_ref, u, du, f_drill, e_drill)
     do node = 1, nNodes
-      d_node = matmul(rotation(du(4:6, node)), normal)
-      call check(error, abs(dot_product(f(4:6, node) - f_drill(4:6, node), d_node)) &
-                        < TOL_EXACT*maxval(abs(f(4:6, :))), .true., "moment about the director")
-      if (allocated(error)) return
+      do k = 1, nDir
+        d_node = matmul(rotation(du(iRot(k):iRot(k)+2, node)), normal)
+        call check(error, abs(dot_product(f(iRot(k):iRot(k)+2, node) - f_drill(iRot(k):iRot(k)+2, node), d_node)) &
+                          < TOL_EXACT*maxval(abs(f(4:9, :))), .true., "moment about the director")
+        if (allocated(error)) return
+      end do
     end do
   end subroutine
 
   subroutine test_element_drilling_angle(error)
     !! Section 18.9: nodes rotated by -theta about the normal, so the midsurface is
-    !! rotated by theta against them, with no strains. Then E = 4 (1/2 k theta**2)
-    !! and m_I = -k theta d_I, also beyond pi/2, where sin(theta) would turn back.
+    !! rotated by theta against them, with no strains. Then E = 2 4 (1/2 k theta**2) for
+    !! the two directors and m_I = -k theta d_I on each, also beyond pi/2, where sin(theta)
+    !! would turn back.
     type(error_type), allocatable, intent(out) :: error
     real(wp), parameter :: ANGLES(4) = [0.3_wp, 1.5_wp, 2.5_wp, -2.5_wp]
     type(linear_shell_t) :: m
     real(wp) :: x_ref(nDimSpace, nNodes), u(nDofNode, nNodes), du(nDofNode, nNodes), f(nDofNode, nNodes)
     real(wp) :: normal(nDimSpace), q(nDimSpace, nDimSpace), e, k, moment
     real(wp), allocatable :: sv(:)
-    integer :: angle, node
+    integer :: angle, node, dir
 
     call make_mat(m, error)
     if (allocated(error)) return
@@ -395,14 +415,16 @@ contains
       if (allocated(error)) return
       call check(error, max_strain(m, sv) < TOL_STRAIN/QUAD_SIZE, .true., "rotation about the normal gives strains")
       if (allocated(error)) return
-      call check(error, abs(e - 2.0_wp*k*ANGLES(angle)**2) < TOL_STRAIN*k*ANGLES(angle)**2, .true., &
+      call check(error, abs(e - 4.0_wp*k*ANGLES(angle)**2) < TOL_STRAIN*k*ANGLES(angle)**2, .true., &
                  "the drilling energy is not 1/2 k theta**2")
       if (allocated(error)) return
       moment = -k*ANGLES(angle)
       do node = 1, nNodes
-        call check(error, maxval(abs(f(4:6, node) - moment*normal)) < TOL_STRAIN*abs(moment), .true., &
-                   "the moment is not -k theta d")
-        if (allocated(error)) return
+        do dir = 1, nDir
+          call check(error, maxval(abs(f(iRot(dir):iRot(dir)+2, node) - moment*normal)) < TOL_STRAIN*abs(moment), .true., &
+                     "the moment is not -k theta d")
+          if (allocated(error)) return
+        end do
       end do
     end do
   end subroutine
@@ -419,7 +441,7 @@ contains
     real(wp), allocatable :: sv(:)
     integer :: node, variant
 
-    call make_mat(m, error)
+    call make_mat(m, error, 1) ! symmetric: a membrane strain gives no bending moment
     if (allocated(error)) return
     x_ref = quad(warped=.false.)
     q = rotation(ORIENT)
@@ -435,7 +457,7 @@ contains
       call new_state(m, sv)
       call element(x_ref, u, du, m, sv, 1, f, e, error)
       if (allocated(error)) return
-      call check(error, maxval(abs(f(4:6, :))) < tol, variant == 1, &
+      call check(error, maxval(abs(f(4:9, :))) < tol, variant == 1, &
                  merge("a symmetric gradient gives a moment ", "a rotated gradient gives no moment  ", variant == 1))
       if (allocated(error)) return
     end do
@@ -499,30 +521,31 @@ contains
     call check(error, maxval(abs(f(1:3, :) - g(1:3, :))) < TOL_FD*maxval(abs(g(1:3, :))), .true., &
                "forces are not the gradient of the energy")
     if (allocated(error)) return
-    call check(error, maxval(abs(f(4:6, :) - g(4:6, :))) < TOL_FD*maxval(abs(g(4:6, :))), .true., &
+    call check(error, maxval(abs(f(4:9, :) - g(4:9, :))) < TOL_FD*maxval(abs(g(4:9, :))), .true., &
                "moments are not the gradient of the energy")
   end subroutine
 
   subroutine test_element_against_the_note(error)
     !! Strains and forces against a literal transcription of the note on a flat
-    !! element, element_of_the_note, with the directors (18.1) and the drilling
-    !! stiffness (18.15)-(18.19). The resultants come from the state, so this tests
-    !! the element and not the material.
+    !! element, element_of_the_note, with the two directors (18.1) and the drilling
+    !! stiffness (18.15)-(18.19), for the sections of slot 1 and 3. The resultants come from
+    !! the state, so this tests the element and not the material.
     type(error_type), allocatable, intent(out) :: error
     real(wp), parameter :: AMPLITUDES(3) = [1.0e-4_wp, 1.0e-2_wp, 0.3_wp]
     type(linear_shell_t) :: m
     real(wp) :: x_ref(nDimSpace, nNodes), u(nDofNode, nNodes), du(nDofNode, nNodes), f(nDofNode, nNodes)
-    real(wp) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes), normal(nDimSpace), q(nDimSpace, nDimSpace), e
+    real(wp) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes, nDir), normal(nDimSpace), q(nDimSpace, nDimSpace), e
     real(wp) :: eps(nEps, nIP), sig(nEps, nIP), f_note(nDofNode, nNodes), f_drill(nDofNode, nNodes), e_drill
     real(wp), allocatable :: sv(:)
-    integer :: amp, ip, node, k0
+    integer :: amp, ip, node, k0, k, slot
 
-    call make_mat(m, error)
-    if (allocated(error)) return
     x_ref = quad(warped=.false.)
     q = rotation(ORIENT)
     normal = q(:, 3)
 
+    do slot = 1, 3, 2
+    call make_mat(m, error, slot)
+    if (allocated(error)) return
     do amp = 1, size(AMPLITUDES)
       call deformation(AMPLITUDES(amp), u, du)
       call new_state(m, sv)
@@ -530,7 +553,9 @@ contains
       if (allocated(error)) return
       do node = 1, nNodes
         x_cur(:, node) = x_ref(:, node) + u(1:3, node)
-        d_node(:, node) = matmul(rotation(du(4:6, node)), normal)
+        do k = 1, nDir
+          d_node(:, node, k) = matmul(rotation(du(iRot(k):iRot(k)+2, node)), normal)
+        end do
       end do
       do ip = 1, nIP
         k0 = (ip-1)*nsv_per_ip(m)
@@ -550,6 +575,7 @@ contains
                  "forces differ from (18.7), (18.8), (18.19)")
       if (allocated(error)) return
     end do
+    end do
   end subroutine
 
   subroutine test_element_beta_against_the_note(error)
@@ -560,10 +586,10 @@ contains
     type(linear_shell_t) :: m
     real(wp) :: x_ref(nDimSpace, nNodes), u(nDofNode, nNodes), du(nDofNode, nNodes), step(nDofNode, nNodes)
     real(wp) :: f0(nDofNode, nNodes), f(nDofNode, nNodes), f_note(nDofNode, nNodes), f_unused(nDofNode, nNodes), e
-    real(wp) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes), normal(nDimSpace), q(nDimSpace, nDimSpace)
+    real(wp) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes, nDir), normal(nDimSpace), q(nDimSpace, nDimSpace)
     real(wp) :: eps_old(nEps, nIP), eps(nEps, nIP), sig(nEps, nIP)
     real(wp), allocatable :: sv_old(:), sv(:)
-    integer :: ip, node
+    integer :: ip, node, k
 
     call make_mat(m, error)
     if (allocated(error)) return
@@ -577,7 +603,9 @@ contains
     if (allocated(error)) return
     do node = 1, nNodes
       x_cur(:, node) = x_ref(:, node) + u(1:3, node)
-      d_node(:, node) = matmul(rotation(du(4:6, node)), normal)
+      do k = 1, nDir
+        d_node(:, node, k) = matmul(rotation(du(iRot(k):iRot(k)+2, node)), normal)
+      end do
     end do
     sig = 0.0_wp
     call element_of_the_note(x_cur, d_node, sig, eps_old, f_unused)
@@ -588,7 +616,9 @@ contains
     u = u + du
     do node = 1, nNodes
       x_cur(:, node) = x_ref(:, node) + u(1:3, node)
-      d_node(:, node) = matmul(rotation(du(4:6, node)), d_node(:, node))
+      do k = 1, nDir
+        d_node(:, node, k) = matmul(rotation(du(iRot(k):iRot(k)+2, node)), d_node(:, node, k))
+      end do
     end do
     call element_of_the_note(x_cur, d_node, sig, eps, f_unused)
     do ip = 1, nIP
@@ -661,7 +691,7 @@ contains
     do node = 1, nNodes
       x = x_ref(:, node) + u(1:3, node)
       net_f = net_f + f(1:3, node)
-      net_m = net_m + cross(x, f(1:3, node)) + f(4:6, node)
+      net_m = net_m + cross(x, f(1:3, node)) + f(4:6, node) + f(7:9, node)
     end do
     tol = TOL_STRAIN*maxval(abs(f))
     call check(error, maxval(abs(net_f)) < tol, .true., "the net force does not vanish")
@@ -753,21 +783,26 @@ contains
     real(wp), parameter :: RHO = 2.5_wp, THICK = 0.03_wp
     real(wp), parameter :: ZETA_I(2, nNodes) = reshape([-1.0_wp, -1.0_wp, 1.0_wp, -1.0_wp, &
                                                         1.0_wp, 1.0_wp, -1.0_wp, 1.0_wp], [2, nNodes])
-    real(wp) :: x_ref(nDimSpace, nNodes), g1(nDimSpace), g2(nDimSpace), area, len_char, r, m_trans, m_rot
-    integer :: shape_kind
+    real(wp), parameter :: FAC(nDir) = [1.7_wp, 1.0_wp]
+    real(wp) :: x_ref(nDimSpace, nNodes), g1(nDimSpace), g2(nDimSpace), area, len_char, r, m_trans, m_rot(nDir)
+    integer :: shape_kind, k
 
     do shape_kind = 1, 2
       x_ref = quad(warped=shape_kind == 2)
       g1 = 0.25_wp*matmul(x_ref, ZETA_I(1, :))
       g2 = 0.25_wp*matmul(x_ref, ZETA_I(2, :))
       len_char = 2.0_wp*norm2(cross(g1, g2))/max(norm2(g1), norm2(g2))
-      r = (16.0_wp + 0.25_wp**4*(3.0_wp*len_char**2/THICK**2)**4)**0.25_wp
       area = quad_area(x_ref)
-      call lumped_nodal_mass(RHO, THICK, x_ref, area, m_trans, m_rot)
+      ! The rotary inertia per area of a director is FAC rho t**3/12, a section as thick as FAC t
+      call lumped_nodal_mass(RHO, THICK, FAC*RHO*THICK**3/12.0_wp, x_ref, area, m_trans, m_rot)
       call check(error, abs(m_trans - RHO*THICK*area/4.0_wp) <= TOL_EXACT*m_trans, .true., "m_trans is not (18.10)")
       if (allocated(error)) return
-      call check(error, abs(m_rot - r*RHO*THICK**3/12.0_wp*area/4.0_wp) <= TOL_EXACT*m_rot, .true., "m_rot is not (18.10)")
-      if (allocated(error)) return
+      do k = 1, nDir
+        r = (16.0_wp + 0.25_wp**4*(3.0_wp*len_char**2/(FAC(k)*THICK**2))**4)**0.25_wp
+        call check(error, abs(m_rot(k) - r*FAC(k)*RHO*THICK**3/12.0_wp*area/4.0_wp) <= TOL_EXACT*m_rot(k), .true., &
+                   "m_rot is not (18.10)")
+        if (allocated(error)) return
+      end do
     end do
   end subroutine
 
@@ -821,27 +856,93 @@ contains
     type(error_type), allocatable, intent(out) :: error
     type(linear_shell_t) :: m
     real(wp) :: x_ref(nDimSpace, nNodes), u(nDofNode, nNodes), v(nDofNode, nNodes), f(nDofNode, nNodes)
-    real(wp) :: m_trans, m_rot, e, char_len
+    real(wp) :: m_trans, m_rot(nDir), e, char_len
     real(wp), allocatable :: sv(:)
     type(shell4_work_t) :: work
     logical :: ok
+    integer :: k
 
     call make_mat(m, error)
     if (allocated(error)) return
     x_ref = quad(warped=.false.)
     call new_state(m, sv)
     u = 0.0_wp
-    v = spread([1.0_wp, 2.0_wp, 3.0_wp, 4.0_wp, 5.0_wp, 6.0_wp], 2, nNodes)
+    v = spread([1.0_wp, 2.0_wp, 3.0_wp, 4.0_wp, 5.0_wp, 6.0_wp, 7.0_wp, 8.0_wp, 9.0_wp], 2, nNodes)
     call shell4_force(x_ref, u, u, v, m, sv, 1.0e-6_wp, 1, 0.0_wp, f, e, char_len, ok, work)
     call check(error, ok, .true., "the test element is degenerate")
     if (allocated(error)) return
-    call lumped_nodal_mass(m%rho, m%t, x_ref, quad_area(x_ref), m_trans, m_rot)
+    call lumped_nodal_mass(m%rho, m%t, m%rinertia, x_ref, quad_area(x_ref), m_trans, m_rot)
     call check(error, maxval(abs(f(1:3, :) - DAMP_TRANS*m_trans*v(1:3, :))) <= TOL_STRAIN*DAMP_TRANS*m_trans, .true., &
                "the translational damping does not use m_trans")
     if (allocated(error)) return
-    call check(error, maxval(abs(f(4:6, :) - DAMP_ROT*m_rot*v(4:6, :))) <= TOL_STRAIN*DAMP_ROT*m_rot, .true., &
-               "the rotational damping does not use m_rot")
+    do k = 1, nDir
+      call check(error, maxval(abs(f(iRot(k):iRot(k)+2, :) - DAMP_ROT*m_rot(k)*v(iRot(k):iRot(k)+2, :))) &
+                        <= TOL_STRAIN*DAMP_ROT*m_rot(k), .true., "the rotational damping does not use m_rot")
+      if (allocated(error)) return
+    end do
   end subroutine
+
+  subroutine test_stable_time_step(error)
+    !! The largest frequency of M**-1 K at the zero state, K by central differences of the
+    !! element forces and M the lumped mass, allows a central difference step of 2/omega. The
+    !! step CWAVE_SAFETY*L/c of the wrapper stays below it, for the sections of slot 1 and 3.
+    type(error_type), allocatable, intent(out) :: error
+    type(linear_shell_t) :: m
+    real(wp) :: x_ref(nDimSpace, nNodes), u(nDofNode, nNodes), du(nDofNode, nNodes), f(nDofNode, nNodes)
+    real(wp) :: kmat(nDofNode*nNodes, nDofNode*nNodes), mdiag(nDofNode*nNodes), mt, mr(nDir)
+    real(wp) :: z(nDofNode*nNodes), w(nDofNode*nNodes), lambda, dt_crit, dt_stable, s, e, area
+    real(wp), allocatable :: sv(:)
+    integer :: slot, i, j, it, node
+
+    x_ref = quad(warped=.false.)
+    area = quad_area(x_ref)
+    do slot = 1, 3, 2
+      call make_mat(m, error, slot)
+      if (allocated(error)) return
+      do j = 1, nDofNode*nNodes
+        node = (j - 1)/nDofNode + 1
+        i = j - (node - 1)*nDofNode
+        s = merge(STEP_FD*QUAD_SIZE, STEP_FD, i <= 3)
+        do it = -1, 1, 2
+          u = 0.0_wp
+          du = 0.0_wp
+          if (i <= 3) u(i, node) = real(it, wp)*s
+          if (i > 3) du(i, node) = real(it, wp)*s
+          call new_state(m, sv)
+          call element(x_ref, u, du, m, sv, 1, f, e, error)
+          if (allocated(error)) return
+          kmat(:, j) = kmat_column(f, kmat(:, j), it)
+        end do
+        kmat(:, j) = kmat(:, j)/(2.0_wp*s)
+      end do
+      call lumped_nodal_mass(m%rho, m%t, m%rinertia, x_ref, area, mt, mr)
+      do j = 1, nDofNode*nNodes
+        i = j - ((j - 1)/nDofNode)*nDofNode
+        mdiag(j) = merge(mt, merge(mr(2), mr(1), i <= 6), i <= 3)
+      end do
+      ! Power iteration; the rigid modes have no stiffness, so the largest value is the one found
+      z = [(1.0_wp + 0.01_wp*real(mod(j*7, 11), wp), j = 1, nDofNode*nNodes)]
+      lambda = 0.0_wp
+      do it = 1, 3000
+        w = matmul(kmat, z)/mdiag
+        lambda = sqrt(sum(w*w)/sum(z*z))
+        z = w/norm2(w)
+      end do
+      dt_crit = 2.0_wp/sqrt(lambda)
+      dt_stable = CWAVE_SAFETY*sqrt(area)/m%wave_speed()
+      call check(error, dt_stable < dt_crit, .true., "the wrapper's time step is above the stability limit")
+      if (allocated(error)) return
+    end do
+  end subroutine
+
+  pure function kmat_column(f, old, it) result(col)
+    !! Accumulates the central difference of the forces: -f at it = -1, then +f at it = 1.
+    real(wp), intent(in) :: f(nDofNode, nNodes), old(nDofNode*nNodes)
+    integer, intent(in) :: it
+    real(wp) :: col(nDofNode*nNodes)
+
+    col = merge(0.0_wp, old, it < 0) + real(it, wp)*reshape(f, [nDofNode*nNodes])
+  end function
 
   ! --- helpers -------------------------------------------------------------
 
@@ -866,18 +967,19 @@ contains
   subroutine element_of_the_note(x_cur, d_node, sig, eps, f_note)
     !! A literal transcription of the note, with dense matrices, on the flat test
     !! element: the interpolation (18.2) and (18.3), the strains (17.11), the matrix
-    !! B_I (18.7), and the sum (18.8) with rows 1:6 at the 2x2 points and rows 7:8 at
-    !! the centre, for the resultants sig at each point.
-    real(wp), intent(in) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes), sig(nEps, nIP)
+    !! B_I (18.7), and the sum (18.8) with rows 1:9 at the 2x2 points and rows 10:13 at
+    !! the centre, for the resultants sig at each point. The strains are the membrane strains,
+    !! the curvatures of the soft and the hard director, and their shears.
+    real(wp), intent(in) :: x_cur(nDimSpace, nNodes), d_node(nDimSpace, nNodes, nDir), sig(nEps, nIP)
     real(wp), intent(out) :: eps(nEps, nIP), f_note(nDofNode, nNodes)
     real(wp), parameter :: GP = 1.0_wp/sqrt(3.0_wp)
     real(wp), parameter :: ZETA(2, nIP) = reshape([-GP, -GP, -GP, GP, GP, -GP, GP, GP, 0.0_wp, 0.0_wp], [2, nIP])
     real(wp), parameter :: ZETA_I(2, nNodes) = reshape([-1.0_wp, -1.0_wp, 1.0_wp, -1.0_wp, &
                                                         1.0_wp, 1.0_wp, -1.0_wp, 1.0_wp], [2, nNodes])
     real(wp) :: shape_fn(nNodes), d_zeta(nNodes, 2), d_x(nNodes, 2), jac(2, 2), det, w
-    real(wp) :: x1(nDimSpace), x2(nDimSpace), d0(nDimSpace), d1(nDimSpace), d2(nDimSpace)
+    real(wp) :: x1(nDimSpace), x2(nDimSpace), d0(nDimSpace, nDir), d1(nDimSpace, nDir), d2(nDimSpace, nDir)
     real(wp) :: b(nEps, nDofNode)
-    integer :: ip, node
+    integer :: ip, node, k
 
     f_note = 0.0_wp
     do ip = 1, nIP
@@ -891,14 +993,17 @@ contains
 
       x1 = matmul(x_cur, d_x(:, 1))
       x2 = matmul(x_cur, d_x(:, 2))
-      d0 = matmul(d_node, shape_fn)
-      d1 = matmul(d_node, d_x(:, 1))
-      d2 = matmul(d_node, d_x(:, 2))
+      do k = 1, nDir
+        d0(:, k) = matmul(d_node(:, :, k), shape_fn)
+        d1(:, k) = matmul(d_node(:, :, k), d_x(:, 1))
+        d2(:, k) = matmul(d_node(:, :, k), d_x(:, 2))
+      end do
 
-      ! (17.11)
+      ! (17.11), the director k = 1 soft and 2 hard
       eps(:, ip) = [0.5_wp*(dot_product(x1, x1) - 1.0_wp), 0.5_wp*(dot_product(x2, x2) - 1.0_wp), dot_product(x1, x2), &
-                    dot_product(x1, d1), dot_product(x2, d2), dot_product(x1, d2) + dot_product(x2, d1), &
-                    dot_product(x1, d0), dot_product(x2, d0)]
+                    dot_product(x1, d1(:, 1)), dot_product(x2, d2(:, 1)), dot_product(x1, d2(:, 1)) + dot_product(x2, d1(:, 1)), &
+                    dot_product(x1, d1(:, 2)), dot_product(x2, d2(:, 2)), dot_product(x1, d2(:, 2)) + dot_product(x2, d1(:, 2)), &
+                    dot_product(x1, d0(:, 1)), dot_product(x2, d0(:, 1)), dot_product(x1, d0(:, 2)), dot_product(x2, d0(:, 2))]
 
       w = merge(det, 4.0_wp*det, ip < nIP)
       do node = 1, nNodes
@@ -907,20 +1012,23 @@ contains
         b(1, 1:3) = d_x(node, 1)*x1
         b(2, 1:3) = d_x(node, 2)*x2
         b(3, 1:3) = d_x(node, 1)*x2 + d_x(node, 2)*x1
-        b(4, 1:3) = d_x(node, 1)*d1
-        b(5, 1:3) = d_x(node, 2)*d2
-        b(6, 1:3) = d_x(node, 1)*d2 + d_x(node, 2)*d1
-        b(7, 1:3) = d_x(node, 1)*d0
-        b(8, 1:3) = d_x(node, 2)*d0
-        b(4, 4:6) = d_x(node, 1)*cross(d_node(:, node), x1)
-        b(5, 4:6) = d_x(node, 2)*cross(d_node(:, node), x2)
-        b(6, 4:6) = d_x(node, 1)*cross(d_node(:, node), x2) + d_x(node, 2)*cross(d_node(:, node), x1)
-        b(7, 4:6) = shape_fn(node)*cross(d_node(:, node), x1)
-        b(8, 4:6) = shape_fn(node)*cross(d_node(:, node), x2)
+        do k = 1, nDir
+          b(3*k+1, 1:3) = d_x(node, 1)*d1(:, k)
+          b(3*k+2, 1:3) = d_x(node, 2)*d2(:, k)
+          b(3*k+3, 1:3) = d_x(node, 1)*d2(:, k) + d_x(node, 2)*d1(:, k)
+          b(8+2*k, 1:3) = d_x(node, 1)*d0(:, k)
+          b(9+2*k, 1:3) = d_x(node, 2)*d0(:, k)
+          b(3*k+1, iRot(k):iRot(k)+2) = d_x(node, 1)*cross(d_node(:, node, k), x1)
+          b(3*k+2, iRot(k):iRot(k)+2) = d_x(node, 2)*cross(d_node(:, node, k), x2)
+          b(3*k+3, iRot(k):iRot(k)+2) = d_x(node, 1)*cross(d_node(:, node, k), x2) &
+                                      + d_x(node, 2)*cross(d_node(:, node, k), x1)
+          b(8+2*k, iRot(k):iRot(k)+2) = shape_fn(node)*cross(d_node(:, node, k), x1)
+          b(9+2*k, iRot(k):iRot(k)+2) = shape_fn(node)*cross(d_node(:, node, k), x2)
+        end do
         if (ip < nIP) then
-          f_note(:, node) = f_note(:, node) + w*matmul(transpose(b(1:6, :)), sig(1:6, ip))
+          f_note(:, node) = f_note(:, node) + w*matmul(transpose(b(1:9, :)), sig(1:9, ip))
         else
-          f_note(:, node) = f_note(:, node) + w*matmul(transpose(b(7:8, :)), sig(7:8, ip))
+          f_note(:, node) = f_note(:, node) + w*matmul(transpose(b(10:13, :)), sig(10:13, ip))
         end if
       end do
     end do
@@ -938,7 +1046,7 @@ contains
     real(wp) :: q(nDimSpace, nDimSpace), r(nDimSpace, nDimSpace), t1(nDimSpace), t2(nDimSpace)
     real(wp) :: x1(nDimSpace), x2(nDimSpace), c1(nDimSpace), c2(nDimSpace), x_cur(nDimSpace, nNodes)
     real(wp) :: d_zeta(nNodes, 2), d_x(nNodes, 2), jac(2, 2), det, s, c, theta, k, g
-    integer :: i, j
+    integer :: i, j, kd
 
     q = rotation(ORIENT)
     x_cur = x_ref + u(1:3, :)
@@ -953,8 +1061,9 @@ contains
 
     f_drill = 0.0_wp
     e_drill = 0.0_wp
+    do kd = 1, nDir
     do i = 1, nNodes
-      r = rotation(du(4:6, i))
+      r = rotation(du(iRot(kd):iRot(kd)+2, i))
       t1 = matmul(r, q(:, 1))
       t2 = matmul(r, q(:, 2))
       s = dot_product(t2, x1) - dot_product(t1, x2)
@@ -967,7 +1076,8 @@ contains
       do j = 1, nNodes
         f_drill(1:3, j) = f_drill(1:3, j) + g*(d_x(j, 1)*c1 + d_x(j, 2)*c2)
       end do
-      f_drill(4:6, i) = f_drill(4:6, i) + g*(cross(c1, x1) + cross(c2, x2))
+      f_drill(iRot(kd):iRot(kd)+2, i) = f_drill(iRot(kd):iRot(kd)+2, i) + g*(cross(c1, x1) + cross(c2, x2))
+    end do
     end do
   end subroutine
 
@@ -977,13 +1087,18 @@ contains
                                  - (XLOC(2, 3) - XLOC(2, 1))*(XLOC(1, 4) - XLOC(1, 2)))
   end function
 
-  subroutine make_mat(m, error)
+  subroutine make_mat(m, error, slot)
+    !! The sandwich section of slot 3, or the one of slot 1
     type(linear_shell_t), intent(out) :: m
     type(error_type), allocatable, intent(out) :: error
+    integer, intent(in), optional :: slot
     logical :: ok
     character(len=:), allocatable :: msg
+    integer :: s
 
-    call m%load(1, ok, msg)
+    s = 3
+    if (present(slot)) s = slot
+    call m%load(s, ok, msg)
     if (.not. ok) call test_failed(error, msg)
   end subroutine
 
@@ -1040,8 +1155,8 @@ contains
   end function
 
   subroutine deformation(amplitude, u, du)
-    !! A fixed irregular deformation. du(4:6) are the rotation vectors of R_I when
-    !! applied to the zero state; u(4:6) repeats them, and the element ignores it.
+    !! A fixed irregular deformation. du(4:9) are the rotation vectors of R_I of the two
+    !! directors when applied to the zero state; u(4:9) repeats them, and the element ignores it.
     real(wp), intent(in) :: amplitude
     real(wp), intent(out) :: u(nDofNode, nNodes), du(nDofNode, nNodes)
     integer :: seed, node, k
@@ -1051,6 +1166,7 @@ contains
       do k = 1, 3
         u(k, node) = 0.2_wp*amplitude*QUAD_SIZE*rnd(seed)
         u(3+k, node) = amplitude*rnd(seed)
+        u(6+k, node) = amplitude*rnd(seed)
       end do
     end do
     du = u
@@ -1107,7 +1223,7 @@ contains
 
     du = 0.0_wp
     do node = 1, nNodes
-      du(4:6, node) = dphi
+      du(4:9, node) = [dphi, dphi]
     end do
   end subroutine
 

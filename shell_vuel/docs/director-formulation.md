@@ -537,3 +537,31 @@ shear differences shrink with the size of the deformation.
   slot 2 at large strain.
 - **Drilling parameter:** `DRILL_SCALE` is calibrated on SemiCyl only. The threshold has
   been narrowed down on 20×20, with the linear material, and is unknown elsewhere.
+
+
+## Two directors: a soft and a hard director with their own rotations
+
+The element now carries two independent directors, 1 soft and 2 hard, in the formulation of
+`A1_two_director_layered_shell.tex`; the shape functions stay bilinear. `shell4_core.fypp` has
+`nDir = 2`, `nDofNode = 9` and `nDofElem = 36`.
+
+- **Dofs.** Per node `[u(1:3), hard rotation (4:6), soft rotation (7:9)]` in the core, `iRot = [7, 4]`.
+  Abaqus gets 8 nodes: the corner nodes 1:4 carry dofs 1:6 and the companion nodes 5:8 the soft rotation
+  as their dofs 1:3. `ABQ_DOF` maps the core's order to the one of Abaqus, and the companion nodes need
+  the coordinates of their corner. `tools/to_two_director.py` converts a 4-node input.
+- **Strains and resultants.** 13: `[eps(3), kappa_soft(3), kappa_hard(3), gamma_soft(2), gamma_hard(2)]`,
+  `nsec` and `IDX_HARD` in `material_base`. The section law is `sig = c0 eps` with a 13 x 13 `c0`,
+  `rinertia(2)` for the lumped rotary masses. `svars` per element are `5 (26 + nstatev) + 72`, 202 for
+  a history-free material, and `*User Element` is `nodes=8 ... variables=202` with the data lines
+  `1, 2, 3, 4, 5, 6` and `5, 1, 2, 3`.
+- **Material.** `shell_linear.json` as before is one hard layer. A list `"layers"` of `t, emod, nu, rho`,
+  from the bottom up, with `"soft": true` for a soft layer, gives a sandwich (slot 3,
+  `default_shell_sandwich.json`); `_section` in `materials_codegen.py` builds `c0` from it. The PANN has
+  8 inputs and sits in the hard-director strains of the 13 only, so the soft director is idle there until
+  a network for the 13 strains is trained.
+- **Drilling.** The penalty acts on each director's rotations, so a section with two active directors has
+  twice the drilling stiffness of one with a single director.
+- **Time step.** `dtimeStable = CWAVE_SAFETY*L/c` is unchanged. The test `stable-time-step` compares it
+  with `2/omega_max` of `M^-1 K` at the zero state: about 7 times below, for slots 1 and 3.
+- **Tests, gfortran.** 60 tests pass, with the new `sandwich-section` and `stable-time-step`. Not run: an Abaqus
+  or ifort build.

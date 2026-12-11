@@ -146,8 +146,8 @@ contains
     real(wp), parameter :: SENTINEL = -999.0_wp
     character(len=*), parameter :: HEADER = &
       'kStep,kInc,total_time,step_time,elem,ip,' // &
-      'eps1,eps2,eps3,eps4,eps5,eps6,eps7,eps8,' // &
-      'sig1,sig2,sig3,sig4,sig5,sig6,sig7,sig8,sv1,sv2'
+      'eps1,eps2,eps3,eps4,eps5,eps6,eps7,eps8,eps9,eps10,eps11,eps12,eps13,' // &
+      'sig1,sig2,sig3,sig4,sig5,sig6,sig7,sig8,sig9,sig10,sig11,sig12,sig13,sv1,sv2'
     real(wp), allocatable :: sv(:)
     real(wp) :: vals(N_COLS), expected(N_COLS)
     real(real64) :: tt, st

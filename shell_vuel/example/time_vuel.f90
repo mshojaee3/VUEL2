@@ -14,21 +14,21 @@ program time_vuel
   use material_registry, only: materials_init
   implicit none
 
-  integer, parameter :: nblock = 136, nnode = 4, ndofel = 24, mcrd = 3
-  integer, parameter :: nsvars = 116, nprops = 1, njprops = 1, npredef = 1
+  integer, parameter :: nblock = 136, nnode = 8, ndofel = 36, mcrd = 3
+  integer, parameter :: nsvars = 202, nprops = 1, njprops = 1, npredef = 1
   integer, parameter :: NCALL = 200, NREP = 3
   real(wp), parameter :: h = 0.05_wp
 
   real(wp) :: rhs(nblock, ndofel)
   real(wp), allocatable :: amass(:, :, :)
-    !! Allocatable: under /Qauto a (136, 24, 24) local overflows the stack.
+    !! Allocatable: under /Qauto a (136, 36, 36) local overflows the stack.
   real(wp) :: dtimeStable(nblock), svars(nblock, nsvars), energy(nblock, 12)
   real(wp) :: props(nprops), coords(nblock, nnode, mcrd)
   real(wp) :: u(nblock, ndofel), du(nblock, ndofel), v(nblock, ndofel), a(nblock, ndofel)
   real(wp) :: time(2), predef(nblock, nnode, npredef, 2), adlmag(nblock)
   real(wp) :: dMassScaleFactor(nblock)
   integer :: jprops(njprops), jElem(nblock), lflags(3)
-  integer :: slot, k, n, i, rep
+  integer :: slot, k, n, i, rep, corner
   integer(int64) :: c0, c1, rate
   real(real64) :: best
 
@@ -52,7 +52,7 @@ program time_vuel
 
   write (*, '(a,i0,a,i0,a,i0,a)') 'internal-force call, ', nblock, ' elements, ', &
     NCALL, ' calls, best of ', NREP, ' runs'
-  do slot = 1, 2
+  do slot = 1, 3
     jprops(1) = slot
     props = 0.0_wp
     jElem = [(k, k = 1, nblock)]
@@ -63,8 +63,10 @@ program time_vuel
     ! A row of quads on a curved strip, so the element is not flat.
     do k = 1, nblock
       do n = 1, nnode
-        coords(k, n, 1) = h*merge(1.0_wp, 0.0_wp, n == 2 .or. n == 3) + h*k
-        coords(k, n, 2) = h*merge(1.0_wp, 0.0_wp, n == 3 .or. n == 4)
+        ! The companion nodes 5:8 sit on the corners
+        corner = mod(n - 1, 4) + 1
+        coords(k, n, 1) = h*merge(1.0_wp, 0.0_wp, corner == 2 .or. corner == 3) + h*k
+        coords(k, n, 2) = h*merge(1.0_wp, 0.0_wp, corner == 3 .or. corner == 4)
         coords(k, n, 3) = 0.1_wp*coords(k, n, 1)**2
       end do
     end do

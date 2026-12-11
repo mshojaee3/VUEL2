@@ -19,6 +19,7 @@ module test_material_pann_nd_gl_eps_to_nd_pot
   use material_base, only: wp
   use material_pann_nd_gl_eps_to_nd_pot, only: pann_nd_gl_eps_to_nd_pot_shell_t
   use forward_ad, only: dual1_n8, ad_value, assignment(=)
+  use material_base, only: nsec, IDX_HARD
   implicit none
   private
   public :: collect_material_pann_nd_gl_eps_to_nd_pot
@@ -368,19 +369,19 @@ contains
     ! so it is measured against the diagonal entries of its row and column.
     do j = 1, 8
       do i = j + 1, 8
-        scale = sqrt(abs(m%c0(i, i)*m%c0(j, j)))
-        call check(error, abs(m%c0(i, j) - m%c0(j, i)) <= RTOL*scale, .true., &
-                   "c0("//itoa(i)//","//itoa(j)//") = "//rtoa(m%c0(i, j))// &
-                   " but c0("//itoa(j)//","//itoa(i)//") = "//rtoa(m%c0(j, i)))
+        scale = sqrt(abs(c8(m, i, i)*c8(m, j, j)))
+        call check(error, abs(c8(m, i, j) - c8(m, j, i)) <= RTOL*scale, .true., &
+                   "c0("//itoa(i)//","//itoa(j)//") = "//rtoa(c8(m, i, j))// &
+                   " but c0("//itoa(j)//","//itoa(i)//") = "//rtoa(c8(m, j, i)))
         if (allocated(error)) return
       end do
     end do
 
     a11 = m%emod*m%t/(1.0_wp - m%nu*m%nu)
-    call check(error, m%c0(1, 1), a11, "c0(1,1) must be E t / (1 - nu**2)", &
+    call check(error, c8(m, 1, 1), a11, "c0(1,1) must be E t / (1 - nu**2)", &
                rel=.true., thr=RTOL)
     if (allocated(error)) return
-    call check(error, m%c0(1, 2), m%nu*a11, "c0(1,2) must be nu c0(1,1)", &
+    call check(error, c8(m, 1, 2), m%nu*a11, "c0(1,2) must be nu c0(1,1)", &
                rel=.true., thr=RTOL)
     if (allocated(error)) return
 
@@ -389,17 +390,17 @@ contains
     do j = 1, 8
       eps = 0.0_wp
       eps(j) = FD_STEP
-      call m%response(eps, sv0, sv1, sigp, 0.0_wp)
+      call resp(m, eps, sv0, sv1, sigp)
       eps(j) = -FD_STEP
-      call m%response(eps, sv0, sv1, sigm, 0.0_wp)
+      call resp(m, eps, sv0, sv1, sigm)
       do i = 1, 8
         fd = (sigp(i) - sigm(i))/(2.0_wp*FD_STEP)
         ! The bending block is some t**2 smaller than the membrane block, so
         ! each entry is measured against the diagonal entries of its row and
         ! column rather than against the whole matrix.
-        scale = sqrt(abs(m%c0(i, i)*m%c0(j, j)))
-        call check(error, abs(m%c0(i, j) - fd) <= RTOL_C0FD*scale, .true., &
-                   "c0("//itoa(i)//","//itoa(j)//") = "//rtoa(m%c0(i, j))// &
+        scale = sqrt(abs(c8(m, i, i)*c8(m, j, j)))
+        call check(error, abs(c8(m, i, j) - fd) <= RTOL_C0FD*scale, .true., &
+                   "c0("//itoa(i)//","//itoa(j)//") = "//rtoa(c8(m, i, j))// &
                    " disagrees with the central difference "//rtoa(fd))
         if (allocated(error)) return
       end do
@@ -447,7 +448,7 @@ contains
     ! neither, but passing one array as both dummies would alias them.
     sv0 = 0.0_wp
     sv1 = 0.0_wp
-    call m%response(eps, sv0, sv1, sig, 0.0_wp)
+    call resp(m, eps, sv0, sv1, sig)
   end subroutine
 
   subroutine make_mat(m, error)
@@ -479,4 +480,27 @@ contains
     write (buf, '(es16.8)') x
     s = trim(adjustl(buf))
   end function
+
+  pure function c8(m, i, j) result(c)
+    !! Entry of c0 in the 8 strains of the law, which sit at IDX_HARD in the section's 13.
+    type(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: m
+    integer, intent(in) :: i, j
+    real(wp) :: c
+
+    c = m%c0(IDX_HARD(i), IDX_HARD(j))
+  end function
+
+  subroutine resp(m, eps8, sv0, sv1, sig8)
+    !! `response` for the 8 strains of the law; the other 5 are zero and carry nothing.
+    type(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: m
+    real(wp), intent(in) :: eps8(8), sv0(:)
+    real(wp), intent(inout) :: sv1(:)
+    real(wp), intent(out) :: sig8(8)
+    real(wp) :: eps(nsec), sig(nsec)
+
+    eps = 0.0_wp
+    eps(IDX_HARD) = eps8
+    call m%response(eps, sv0, sv1, sig, 0.0_wp)
+    sig8 = sig(IDX_HARD)
+  end subroutine
 end module

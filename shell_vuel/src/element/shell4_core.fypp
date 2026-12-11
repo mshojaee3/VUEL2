@@ -11,7 +11,7 @@ module element_shell4_core
   !! descriptors, which shows up as an access violation inside the Abaqus
   !! packager rather than as a compiler error.
   use kinds, only: wp
-  use material_base, only: material_t
+  use material_base, only: material_t, nsec
   implicit none
   private
 
@@ -29,7 +29,7 @@ module element_shell4_core
             iElTh, iElDmd, iElDc, nElEnergy, &
             iPredValueNew, iPredValueOld, nPred, &
             iStepTime, iTotalTime, nTime
-  public :: nDimSurf, nNodes, nDofNode, nDofElem, nDimSpace
+  public :: nDimSurf, nNodes, nDofNode, nDofElem, nDimSpace, nDir, iRot, ABQ_DOF
 
   ! ===========================================================================
   ! user-defined parameters
@@ -44,11 +44,11 @@ module element_shell4_core
   !> (2x2) + 1 reduced shear.
   integer, parameter :: nIP = 5
   !> Per-integration-point svars layout (1-based within the IP block):
-  !>   [ eps(8) | sig(8) | material state(mat%nstatev) ]
+  !>   [ eps(13) | sig(13) | material state(mat%nstatev) ]
   !> The element holds nIP such blocks back to back, followed by the nSvarsRot
   !> values of the nodal rotations.
-  integer, parameter :: svEps = 1,  nEps = 8, &
-                        svSig = svEps + nEps, nSig = 8, &
+  integer, parameter :: svEps = 1,  nEps = nsec, &
+                        svSig = svEps + nEps, nSig = nsec, &
                         svMat = svSig + nSig
   !> Core (material-independent) values per integration point.
   integer, parameter :: nSvarsCore = svMat - 1
@@ -122,12 +122,21 @@ module element_shell4_core
   integer, parameter :: nGP = 2
   !> Number of element nodes
   integer, parameter :: nNodes = 4
-  !> Number of nodal DOFs
-  integer, parameter :: nDofNode = 6
+  !> Number of nodal DOFs: u, the rotation of the hard director, the rotation of the soft one
+  integer, parameter :: nDofNode = 9
   !> Number of element DOFs
   integer, parameter :: nDofElem = nNodes * nDofNode
-  !> Values of the nodal rotations in svars: one 3x3 matrix R - I per node
-  integer, parameter :: nSvarsRot = nDimSpace * nDimSpace * nNodes
+  !> Directors: 1 is the soft one and 2 the hard one. iRot gives the first of their rotation dofs.
+  integer, parameter :: nDir = 2
+  integer, parameter :: iRot(nDir) = [7, 4]
+  !> Position of dof i of node n in Abaqus's element vector: the nodes 1:4 carry the dofs 1:6, the
+  !> companion nodes 5:8 the soft rotation
+  integer, parameter :: ABQ_DOF(nDofElem) = [ 1,  2,  3,  4,  5,  6, 25, 26, 27, &
+                                                   7,  8,  9, 10, 11, 12, 28, 29, 30, &
+                                                  13, 14, 15, 16, 17, 18, 31, 32, 33, &
+                                                  19, 20, 21, 22, 23, 24, 34, 35, 36]
+  !> Values of the nodal rotations in svars: one 3x3 matrix R - I per node and director
+  integer, parameter :: nSvarsRot = nDimSpace * nDimSpace * nNodes * nDir
 
   ! ===========================================================================
   ! compile-time computations
@@ -202,19 +211,19 @@ module element_shell4_core
   !> ifort adds a run-time contiguity check at every call that passes them.
   !> Trailing comments give the symbols of the element documentation.
   type, public :: shell4_work_t
-     real(wp) :: rbar(nDimSpace, nDimSpace, nNodes) ! R_I - I
+     real(wp) :: rbar(nDimSpace, nDimSpace, nNodes, nDir) ! R_I - I
      real(wp) :: x_cen_ref(nDimSpace)
      real(wp) :: frame_ref(nDimSpace, nDimSpace)
      real(wp) :: x_ref_loc(nDimSurf, nNodes)
      real(wp) :: dx_ref_glob(nDimSpace, nNodes)
      real(wp) :: dNdx(nNodes, nDimSurf, nIP), detJ(nIP)
-     real(wp) :: dd(nDimSpace, nNodes)             ! dd_I = R_I N - N
-     real(wp) :: d_node(nDimSpace, nNodes)         ! d_I = N + dd_I
+     real(wp) :: dd(nDimSpace, nNodes, nDir)       ! dd_I = R_I N - N
+     real(wp) :: d_node(nDimSpace, nNodes, nDir)   ! d_I = N + dd_I
      real(wp) :: tan_ref(nDimSpace, nDimSurf)      ! X,a
      real(wp) :: tan_cur(nDimSpace, nDimSurf)      ! x,a
      real(wp) :: grad_u(nDimSpace, nDimSurf)       ! u,a
-     real(wp) :: grad_d(nDimSpace, nDimSurf)       ! d,a
-     real(wp) :: dd_ip(nDimSpace), d_ip(nDimSpace) ! d - N, d
+     real(wp) :: grad_d(nDimSpace, nDimSurf, nDir) ! d,a
+     real(wp) :: dd_ip(nDimSpace, nDir), d_ip(nDimSpace, nDir) ! d - N, d
      real(wp) :: f_a(nDimSpace, nDimSurf)          ! force per N_I,a in add_mb_force
      real(wp) :: m_a(nDimSpace, nDimSurf)          ! moment per N_I,a in add_mb_force
      real(wp) :: t_a(nDimSpace, nDimSurf)          ! t_a = R_I E_a in add_drill_force
@@ -251,8 +260,8 @@ contains
      type(shell4_work_t), intent(inout) :: work
      !! scratch, see shell4_work_t
 
-     integer :: i, j, node, iv
-     real(wp) :: area, m_trans, m_rot
+     integer :: i, k, node, iv
+     real(wp) :: area, m_trans, m_rot(nDir)
      logical :: degenerate
 
      ok = .false.
@@ -261,26 +270,11 @@ contains
      ! --- nodal rotations, ahead of the checks: a degenerate element stays in
      ! step with its nodes ---
      iv = nIP*nsv_per_ip(mat)
-     do node = 1, nNodes
-        do j = 1, nDimSpace
-           do i = 1, nDimSpace
-              iv = iv + 1
-              work%rbar(i, j, node) = sv(iv)
-           end do
-        end do
-     end do
+     work%rbar = reshape(sv(iv+1:iv+nSvarsRot), shape(work%rbar))
      ! At kinc = 0 the increment is empty and du is not one: in a run with domains,
      ! Abaqus leaves unrelated values in its rotational entries on one rank.
      if (kinc .gt. 0) call update_rotations(du_glob, kinc, work%rbar)
-     iv = nIP*nsv_per_ip(mat)
-     do node = 1, nNodes
-        do j = 1, nDimSpace
-           do i = 1, nDimSpace
-              iv = iv + 1
-              sv(iv) = work%rbar(i, j, node)
-           end do
-        end do
-     end do
+     sv(iv+1:iv+nSvarsRot) = reshape(work%rbar, [nSvarsRot])
 
      ! TODO: Does x_cen_ref correspond to the interpolation value at xi, eta = 0?
      work%x_cen_ref = sum(x_ref_glob, dim=2)/nNodes ! Coordinate of the reference centroid
@@ -304,11 +298,13 @@ contains
      if (degenerate) return
 
      ! --- director offsets dd_I = R_I N - N, with N = frame_ref(:, 3) ---
-     do node = 1, nNodes
-        do i = 1, nDimSpace
-           work%dd(i, node) = work%rbar(i, 1, node)*work%frame_ref(1, 3) &
-                            + work%rbar(i, 2, node)*work%frame_ref(2, 3) &
-                            + work%rbar(i, 3, node)*work%frame_ref(3, 3)
+     do k = 1, nDir
+        do node = 1, nNodes
+           do i = 1, nDimSpace
+              work%dd(i, node, k) = work%rbar(i, 1, node, k)*work%frame_ref(1, 3) &
+                                  + work%rbar(i, 2, node, k)*work%frame_ref(2, 3) &
+                                  + work%rbar(i, 3, node, k)*work%frame_ref(3, 3)
+           end do
         end do
      end do
 
@@ -325,9 +321,12 @@ contains
      ! DAMP_TRANS on the translations, DAMP_ROT on the rotations.
      ! (VUEL gets no automatic bulk viscosity; this replaces it)
      if (DAMP_TRANS .gt. 0.0_wp .or. DAMP_ROT .gt. 0.0_wp) then
-        call lumped_nodal_mass(mat%rho, mat%t, x_ref_glob, area, m_trans, m_rot)
+        call lumped_nodal_mass(mat%rho, mat%t, mat%rinertia, x_ref_glob, area, m_trans, m_rot)
         f_glob(1:3, :) = f_glob(1:3, :) + DAMP_TRANS * m_trans * v_glob(1:3, :)
-        f_glob(4:6, :) = f_glob(4:6, :) + DAMP_ROT * m_rot * v_glob(4:6, :)
+        do k = 1, nDir
+           f_glob(iRot(k):iRot(k)+2, :) = f_glob(iRot(k):iRot(k)+2, :) &
+                                        + DAMP_ROT * m_rot(k) * v_glob(iRot(k):iRot(k)+2, :)
+        end do
      endif
 
      char_len = sqrt(area)
@@ -337,9 +336,9 @@ contains
 
    subroutine corelem(dNdx, detJ, x_ref, u_glob, dd, normal, mat, sv, dtime, beta, f_int, e_int, work)
      !! Internal nodal forces and moments of one element in global components,
-     !! the quadrature of (18.8): rows 1:6 of B at the 2x2 points, rows 7:8 at the
+     !! the quadrature of (18.8): rows 1:9 of B at the 2x2 points, rows 10:13 at the
      !! centre; and the drilling stiffness (18.19). Nodal DOF order in f_int: f_I,
-     !! m_I, with m_I conjugate to the spatial virtual rotation of (18.4).
+     !! m_hard, m_soft, each conjugate to the spatial virtual rotation of (18.4) of its director.
      !!
      !! Rayleigh-beta damping (18.23) adds the viscous resultants (18.24)
      !!    beta c0 (eps^{n+1} - eps^n)/dtime
@@ -351,8 +350,8 @@ contains
      !! nodal positions, relative to any fixed point
      real(wp), intent(in) :: u_glob(nDofNode, nNodes)
      !! components 1:3 are the displacements
-     real(wp), intent(in) :: dd(nDimSpace, nNodes)
-     !! director offsets dd_I = R_I N - N
+     real(wp), intent(in) :: dd(nDimSpace, nNodes, nDir)
+     !! director offsets dd_I = R_I N - N, of the soft and the hard director
      real(wp), intent(in) :: normal(nDimSpace)
      !! element normal N
      class(material_t), intent(in) :: mat
@@ -362,7 +361,7 @@ contains
      type(shell4_work_t), intent(inout) :: work
      !! scratch, see shell4_work_t
 
-     integer :: ig, jg, node
+     integer :: ig, jg, node, k
      integer :: nsv, ip, k0
      real(wp) :: wgt, detJ_ip, beta_dt
      real(wp) :: eps(nEps), sig(nEps)
@@ -376,8 +375,10 @@ contains
      beta_dt = 0.0_wp
      if (dtime .gt. 0.0_wp) beta_dt = beta/dtime
 
-     do node = 1, nNodes
-        work%d_node(:, node) = normal + dd(:, node)
+     do k = 1, nDir
+        do node = 1, nNodes
+           work%d_node(:, node, k) = normal + dd(:, node, k)
+        end do
      end do
 
      !-----------------------------------------------------------------------
@@ -397,7 +398,7 @@ contains
            call ip_state_update(mat, sv(k0+1:k0+nsv), eps, dtime, sig)
 
            ! TODO: Is this energy calculation also valid for non-linear material?
-           e_int = e_int + 0.5_wp * dot_product(eps(1:6), sig(1:6)) * detJ_ip * wgt
+           e_int = e_int + 0.5_wp * dot_product(eps(1:9), sig(1:9)) * detJ_ip * wgt
 
            if (beta_dt .gt. 0.0_wp) call add_viscous_resultants(mat, work%deps, beta_dt, work%sig_visc, sig)
            call add_mb_force(dNdx(:,:,ip), work%tan_cur, work%grad_d, work%d_node, sig, detJ_ip*wgt, &
@@ -420,7 +421,7 @@ contains
      call ip_state_update(mat, sv(k0+1:k0+nsv), eps, dtime, sig)
 
      ! TODO: Is this energy calculation also valid for non-linear material?
-     e_int = e_int + 0.5_wp * (dot_product(eps(7:8), sig(7:8))) * detJ_ip * wgt
+     e_int = e_int + 0.5_wp * (dot_product(eps(10:13), sig(10:13))) * detJ_ip * wgt
 
      if (beta_dt .gt. 0.0_wp) call add_viscous_resultants(mat, work%deps, beta_dt, work%sig_visc, sig)
      call add_shear_force(N1, dNdx(:,:,nIP), work%tan_cur, work%d_ip, work%d_node, sig, detJ_ip*wgt, f_int)
@@ -429,8 +430,10 @@ contains
      !     Drilling stiffness : x,a and u,a at the centre, from above; detJ at
      !     the centre is A/4
      !-----------------------------------------------------------------------
-     call add_drill_force(dNdx(:,:,nIP), work%frame_ref, work%rbar, work%tan_cur, work%grad_u, &
-                          DRILL_SCALE*mat%gref*mat%t*detJ_ip, work%t_a, work%f_a, f_int, e_int)
+     do k = 1, nDir
+        call add_drill_force(dNdx(:,:,nIP), work%frame_ref, work%rbar(:,:,:,k), iRot(k), work%tan_cur, work%grad_u, &
+                             DRILL_SCALE*mat%gref*mat%t*detJ_ip, work%t_a, work%f_a, f_int, e_int)
+     end do
    end subroutine corelem
 
 
@@ -451,76 +454,90 @@ contains
 
 
    pure subroutine add_mb_force(dNdx, tan_cur, grad_d, d_node, sig, wdetJ, f_a, m_a, f_int)
-      !! Membrane and bending forces of one 2x2 point, B_I^T sig with rows 1:6 of
-      !! (18.7):
-      !!    f_I += w [N_I,1 (x,1 s1 + x,2 s3 + d,1 s4 + d,2 s6)
-      !!            + N_I,2 (x,2 s2 + x,1 s3 + d,2 s5 + d,1 s6)]
-      !!    m_I += w d_I x [N_I,1 (x,1 s4 + x,2 s6) + N_I,2 (x,2 s5 + x,1 s6)]
+      !! Membrane and bending forces of one 2x2 point, B_I^T sig with rows 1:9 of
+      !! (18.7), the curvatures of the director k in the rows 3k+1:3k+3:
+      !!    f_I += w [N_I,1 (x,1 s1 + x,2 s3 + sum_k d_k,1 s(3k+1) + d_k,2 s(3k+3))
+      !!            + N_I,2 (x,2 s2 + x,1 s3 + sum_k d_k,2 s(3k+2) + d_k,1 s(3k+3))]
+      !!    m_kI += w d_kI x [N_I,1 (x,1 s(3k+1) + x,2 s(3k+3)) + N_I,2 (x,2 s(3k+2) + x,1 s(3k+3))]
       real(wp), intent(in) :: dNdx(nNodes, nDimSurf)
-      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
+      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf, nDir)
       !! x,a and d,a at this point
-      real(wp), intent(in) :: d_node(nDimSpace, nNodes)
+      real(wp), intent(in) :: d_node(nDimSpace, nNodes, nDir)
       real(wp), intent(in) :: sig(nEps)
       real(wp), intent(in) :: wdetJ
       !! quadrature weight times detJ
       real(wp), intent(inout) :: f_a(nDimSpace, nDimSurf), m_a(nDimSpace, nDimSurf)
       !! scratch: the terms in round brackets above
       real(wp), intent(inout) :: f_int(nDofNode, nNodes)
-      integer :: aNode
+      integer :: aNode, k, i0
       real(wp) :: dux, duy, ax, ay, az
 
-      f_a(:, 1) = tan_cur(:, 1)*sig(1) + tan_cur(:, 2)*sig(3) + grad_d(:, 1)*sig(4) + grad_d(:, 2)*sig(6)
-      f_a(:, 2) = tan_cur(:, 2)*sig(2) + tan_cur(:, 1)*sig(3) + grad_d(:, 2)*sig(5) + grad_d(:, 1)*sig(6)
-      m_a(:, 1) = tan_cur(:, 1)*sig(4) + tan_cur(:, 2)*sig(6)
-      m_a(:, 2) = tan_cur(:, 2)*sig(5) + tan_cur(:, 1)*sig(6)
-
+      f_a(:, 1) = tan_cur(:, 1)*sig(1) + tan_cur(:, 2)*sig(3)
+      f_a(:, 2) = tan_cur(:, 2)*sig(2) + tan_cur(:, 1)*sig(3)
+      do k = 1, nDir
+         f_a(:, 1) = f_a(:, 1) + grad_d(:, 1, k)*sig(3*k+1) + grad_d(:, 2, k)*sig(3*k+3)
+         f_a(:, 2) = f_a(:, 2) + grad_d(:, 2, k)*sig(3*k+2) + grad_d(:, 1, k)*sig(3*k+3)
+      end do
       do aNode = 1, nNodes
          dux = wdetJ * dNdx(aNode, 1)
          duy = wdetJ * dNdx(aNode, 2)
          f_int(1:3,aNode) = f_int(1:3,aNode) + dux * f_a(:, 1) + duy * f_a(:, 2)
-         ax = dux * m_a(1, 1) + duy * m_a(1, 2)
-         ay = dux * m_a(2, 1) + duy * m_a(2, 2)
-         az = dux * m_a(3, 1) + duy * m_a(3, 2)
-         f_int(4,aNode) = f_int(4,aNode) + d_node(2,aNode) * az - d_node(3,aNode) * ay
-         f_int(5,aNode) = f_int(5,aNode) + d_node(3,aNode) * ax - d_node(1,aNode) * az
-         f_int(6,aNode) = f_int(6,aNode) + d_node(1,aNode) * ay - d_node(2,aNode) * ax
+      end do
+
+      do k = 1, nDir
+         i0 = iRot(k)
+         m_a(:, 1) = tan_cur(:, 1)*sig(3*k+1) + tan_cur(:, 2)*sig(3*k+3)
+         m_a(:, 2) = tan_cur(:, 2)*sig(3*k+2) + tan_cur(:, 1)*sig(3*k+3)
+         do aNode = 1, nNodes
+            dux = wdetJ * dNdx(aNode, 1)
+            duy = wdetJ * dNdx(aNode, 2)
+            ax = dux * m_a(1, 1) + duy * m_a(1, 2)
+            ay = dux * m_a(2, 1) + duy * m_a(2, 2)
+            az = dux * m_a(3, 1) + duy * m_a(3, 2)
+            f_int(i0,aNode) = f_int(i0,aNode) + d_node(2,aNode,k) * az - d_node(3,aNode,k) * ay
+            f_int(i0+1,aNode) = f_int(i0+1,aNode) + d_node(3,aNode,k) * ax - d_node(1,aNode,k) * az
+            f_int(i0+2,aNode) = f_int(i0+2,aNode) + d_node(1,aNode,k) * ay - d_node(2,aNode,k) * ax
+         end do
       end do
    end subroutine
 
 
    pure subroutine add_shear_force(N, dNdx, tan_cur, d_ip, d_node, sig, wdetJ, f_int)
-      !! Transverse shear forces of the reduced point, B_I^T sig with rows 7:8 of
-      !! (18.7):
-      !!    f_I += w (N_I,1 s7 + N_I,2 s8) d
-      !!    m_I += w N_I d_I x (x,1 s7 + x,2 s8)
+      !! Transverse shear forces of the reduced point, B_I^T sig with rows 10:13 of
+      !! (18.7), the shear of the director k in the rows 8+2k:9+2k:
+      !!    f_I += w sum_k (N_I,1 s(8+2k) + N_I,2 s(9+2k)) d_k
+      !!    m_kI += w N_I d_kI x (x,1 s(8+2k) + x,2 s(9+2k))
       real(wp), intent(in) :: N(nNodes), dNdx(nNodes, nDimSurf)
-      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), d_ip(nDimSpace)
+      real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), d_ip(nDimSpace, nDir)
       !! x,a and d at this point
-      real(wp), intent(in) :: d_node(nDimSpace, nNodes)
+      real(wp), intent(in) :: d_node(nDimSpace, nNodes, nDir)
       real(wp), intent(in) :: sig(nEps)
       real(wp), intent(in) :: wdetJ
       !! quadrature weight times detJ
       real(wp), intent(inout) :: f_int(nDofNode, nNodes)
-      integer :: aNode
+      integer :: aNode, k, i0
       real(wp) :: ax, ay, az, wN
 
-      ax = tan_cur(1, 1)*sig(7) + tan_cur(1, 2)*sig(8)
-      ay = tan_cur(2, 1)*sig(7) + tan_cur(2, 2)*sig(8)
-      az = tan_cur(3, 1)*sig(7) + tan_cur(3, 2)*sig(8)
-
-      do aNode = 1, nNodes
-         f_int(1:3,aNode) = f_int(1:3,aNode) &
-                          + wdetJ * (dNdx(aNode, 1) * sig(7) + dNdx(aNode, 2) * sig(8)) * d_ip
-         wN = wdetJ * N(aNode)
-         f_int(4,aNode) = f_int(4,aNode) + wN * (d_node(2,aNode) * az - d_node(3,aNode) * ay)
-         f_int(5,aNode) = f_int(5,aNode) + wN * (d_node(3,aNode) * ax - d_node(1,aNode) * az)
-         f_int(6,aNode) = f_int(6,aNode) + wN * (d_node(1,aNode) * ay - d_node(2,aNode) * ax)
+      do k = 1, nDir
+         i0 = iRot(k)
+         ax = tan_cur(1, 1)*sig(8+2*k) + tan_cur(1, 2)*sig(9+2*k)
+         ay = tan_cur(2, 1)*sig(8+2*k) + tan_cur(2, 2)*sig(9+2*k)
+         az = tan_cur(3, 1)*sig(8+2*k) + tan_cur(3, 2)*sig(9+2*k)
+         do aNode = 1, nNodes
+            f_int(1:3,aNode) = f_int(1:3,aNode) &
+                             + wdetJ * (dNdx(aNode, 1) * sig(8+2*k) + dNdx(aNode, 2) * sig(9+2*k)) * d_ip(:, k)
+            wN = wdetJ * N(aNode)
+            f_int(i0,aNode) = f_int(i0,aNode) + wN * (d_node(2,aNode,k) * az - d_node(3,aNode,k) * ay)
+            f_int(i0+1,aNode) = f_int(i0+1,aNode) + wN * (d_node(3,aNode,k) * ax - d_node(1,aNode,k) * az)
+            f_int(i0+2,aNode) = f_int(i0+2,aNode) + wN * (d_node(1,aNode,k) * ay - d_node(2,aNode,k) * ax)
+         end do
       end do
    end subroutine
 
 
-   pure subroutine add_drill_force(dNdx, frame, rbar, tan_cur, grad_u, kdrill, t_a, f_a, f_int, e_int)
-      !! Drilling stiffness at the nodes of one element, (18.15)-(18.19):
+   pure subroutine add_drill_force(dNdx, frame, rbar, i0, tan_cur, grad_u, kdrill, t_a, f_a, f_int, e_int)
+      !! Drilling stiffness of one director, whose rotation dofs start at i0, at the nodes of one
+      !! element, (18.15)-(18.19):
       !!    S = t2 . x,1 - t1 . x,2,  C = t1 . x,1 + t2 . x,2,  th = atan2(S, C)
       !!    e_int += 1/2 k th**2
       !!    f_J += g (N_J,1 c1 + N_J,2 c2),  m_I += g (c1 x x,1 + c2 x x,2)
@@ -532,6 +549,7 @@ contains
       real(wp), intent(in) :: frame(nDimSpace, nDimSpace)
       !! element frame, E_a = frame(:, a)
       real(wp), intent(in) :: rbar(nDimSpace, nDimSpace, nNodes)
+      integer, intent(in) :: i0
       real(wp), intent(in) :: tan_cur(nDimSpace, nDimSurf), grad_u(nDimSpace, nDimSurf)
       !! x,a and u,a at the centre
       real(wp), intent(in) :: kdrill
@@ -569,9 +587,9 @@ contains
          f_a(1, 2) = f_a(1, 2) + c2x
          f_a(2, 2) = f_a(2, 2) + c2y
          f_a(3, 2) = f_a(3, 2) + c2z
-         f_int(4, node) = f_int(4, node) + c1y*tan_cur(3, 1) - c1z*tan_cur(2, 1) + c2y*tan_cur(3, 2) - c2z*tan_cur(2, 2)
-         f_int(5, node) = f_int(5, node) + c1z*tan_cur(1, 1) - c1x*tan_cur(3, 1) + c2z*tan_cur(1, 2) - c2x*tan_cur(3, 2)
-         f_int(6, node) = f_int(6, node) + c1x*tan_cur(2, 1) - c1y*tan_cur(1, 1) + c2x*tan_cur(2, 2) - c2y*tan_cur(1, 2)
+         f_int(i0, node) = f_int(i0, node) + c1y*tan_cur(3, 1) - c1z*tan_cur(2, 1) + c2y*tan_cur(3, 2) - c2z*tan_cur(2, 2)
+         f_int(i0+1, node) = f_int(i0+1, node) + c1z*tan_cur(1, 1) - c1x*tan_cur(3, 1) + c2z*tan_cur(1, 2) - c2x*tan_cur(3, 2)
+         f_int(i0+2, node) = f_int(i0+2, node) + c1x*tan_cur(2, 1) - c1y*tan_cur(1, 1) + c2x*tan_cur(2, 2) - c2y*tan_cur(1, 2)
       end do
       do node = 1, nNodes
          f_int(1:3, node) = f_int(1:3, node) + dNdx(node, 1)*f_a(:, 1) + dNdx(node, 2)*f_a(:, 2)
@@ -585,34 +603,36 @@ contains
       !! comes from dd_I alone, since the shape gradients sum to zero (16.1).
       real(wp), intent(in) :: x_ref(nDimSpace, nNodes)
       real(wp), intent(in) :: u_glob(nDofNode, nNodes)
-      real(wp), intent(in) :: dd(nDimSpace, nNodes)
+      real(wp), intent(in) :: dd(nDimSpace, nNodes, nDir)
       real(wp), intent(in) :: normal(nDimSpace)
       real(wp), intent(in) :: N(nNodes), dNdx(nNodes, nDimSurf)
       real(wp), intent(out) :: tan_ref(nDimSpace, nDimSurf), tan_cur(nDimSpace, nDimSurf)
       !! X,a and x,a
-      real(wp), intent(out) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
+      real(wp), intent(out) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf, nDir)
       !! u,a and d,a
-      real(wp), intent(out) :: dd_ip(nDimSpace), d_ip(nDimSpace)
+      real(wp), intent(out) :: dd_ip(nDimSpace, nDir), d_ip(nDimSpace, nDir)
       !! d - N and d
       real(wp), intent(out) :: eps(nEps)
-      integer :: a, node
+      integer :: a, node, k
 
       do a = 1, nDimSurf
          tan_ref(:, a) = 0.0_wp
          grad_u(:, a) = 0.0_wp
-         grad_d(:, a) = 0.0_wp
+         grad_d(:, a, :) = 0.0_wp
          do node = 1, nNodes
             tan_ref(:, a) = tan_ref(:, a) + dNdx(node, a) * x_ref(:, node)
             grad_u(:, a) = grad_u(:, a) + dNdx(node, a) * u_glob(1:3, node)
-            grad_d(:, a) = grad_d(:, a) + dNdx(node, a) * dd(:, node)
+            do k = 1, nDir
+               grad_d(:, a, k) = grad_d(:, a, k) + dNdx(node, a) * dd(:, node, k)
+            end do
          end do
          tan_cur(:, a) = tan_ref(:, a) + grad_u(:, a)
       end do
       dd_ip = 0.0_wp
       do node = 1, nNodes
-         dd_ip = dd_ip + N(node) * dd(:, node)
+         dd_ip = dd_ip + N(node) * dd(:, node, :)
       end do
-      d_ip = normal + dd_ip
+      d_ip = dd_ip + spread(normal, 2, nDir)
 
       call gl_eps(tan_ref, tan_cur, grad_u, grad_d, dd_ip, d_ip, eps)
    end subroutine
@@ -624,23 +644,27 @@ contains
       !!    eps_ab = 1/2 (x,a . x,b - X,a . X,b)
       !!    kap_ab = 1/2 (x,a . d,b + x,b . d,a)
       !!    gam_a  = x,a . d - X,a . N
+      !! with kap and gam of the director k in eps(3k+1:3k+3) and eps(8+2k:9+2k)
       !! They are written in u,a and d - N, so that the initial values cancel
       !! exactly instead of in floating point. For a flat element X,a . X,b is the
       !! unit matrix and X,a . N is zero, which gives (17.11).
       real(wp), intent(in) :: tan_ref(nDimSpace, nDimSurf), tan_cur(nDimSpace, nDimSurf)
-      real(wp), intent(in) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf)
-      real(wp), intent(in) :: dd_ip(nDimSpace), d_ip(nDimSpace)
+      real(wp), intent(in) :: grad_u(nDimSpace, nDimSurf), grad_d(nDimSpace, nDimSurf, nDir)
+      real(wp), intent(in) :: dd_ip(nDimSpace, nDir), d_ip(nDimSpace, nDir)
       real(wp), intent(out) :: eps(nEps)
+      integer :: k
 
       eps(1) = dot_product(tan_ref(:, 1), grad_u(:, 1)) + 0.5_wp * dot_product(grad_u(:, 1), grad_u(:, 1))
       eps(2) = dot_product(tan_ref(:, 2), grad_u(:, 2)) + 0.5_wp * dot_product(grad_u(:, 2), grad_u(:, 2))
       eps(3) = dot_product(tan_ref(:, 1), grad_u(:, 2)) + dot_product(tan_ref(:, 2), grad_u(:, 1)) &
              + dot_product(grad_u(:, 1), grad_u(:, 2))
-      eps(4) = dot_product(tan_cur(:, 1), grad_d(:, 1))
-      eps(5) = dot_product(tan_cur(:, 2), grad_d(:, 2))
-      eps(6) = dot_product(tan_cur(:, 1), grad_d(:, 2)) + dot_product(tan_cur(:, 2), grad_d(:, 1))
-      eps(7) = dot_product(tan_ref(:, 1), dd_ip) + dot_product(grad_u(:, 1), d_ip)
-      eps(8) = dot_product(tan_ref(:, 2), dd_ip) + dot_product(grad_u(:, 2), d_ip)
+      do k = 1, nDir
+         eps(3*k+1) = dot_product(tan_cur(:, 1), grad_d(:, 1, k))
+         eps(3*k+2) = dot_product(tan_cur(:, 2), grad_d(:, 2, k))
+         eps(3*k+3) = dot_product(tan_cur(:, 1), grad_d(:, 2, k)) + dot_product(tan_cur(:, 2), grad_d(:, 1, k))
+         eps(8+2*k) = dot_product(tan_ref(:, 1), dd_ip(:, k)) + dot_product(grad_u(:, 1), d_ip(:, k))
+         eps(9+2*k) = dot_product(tan_ref(:, 2), dd_ip(:, k)) + dot_product(grad_u(:, 2), d_ip(:, k))
+      end do
    end subroutine
 
    !=======================================================================
@@ -648,8 +672,8 @@ contains
    !=======================================================================
 
    pure subroutine update_rotations(du_glob, kinc, rbar)
-      !! R^{n+1} = exp(dphi) R^n for all nodes, on the offsets rbar = R - I, with
-      !! dphi = du_glob(4:6, node) in global components; (18.13) of the element
+      !! R^{n+1} = exp(dphi) R^n for all nodes and both directors, on the offsets rbar = R - I,
+      !! with dphi = du_glob(iRot(k):iRot(k)+2, node) in global components; (18.13) of the element
       !! documentation. Every ROT_ORTHO_INTERVAL increments, also (18.14).
       !!
       !! The Rodrigues coefficients a = sin(t)/t and b = (1 - cos(t))/t**2 use the
@@ -659,15 +683,16 @@ contains
       !! https://en.wikipedia.org/wiki/List_of_trigonometric_identities#Multiple-angle_and_half-angle_formulas
       real(wp), intent(in) :: du_glob(nDofNode, nNodes)
       integer, intent(in) :: kinc
-      real(wp), intent(inout) :: rbar(nDimSpace, nDimSpace, nNodes)
-      integer :: node, j
+      real(wp), intent(inout) :: rbar(nDimSpace, nDimSpace, nNodes, nDir)
+      integer :: node, j, k
       real(wp) :: px, py, pz, t2, half, sinc_half, a, b
       real(wp) :: rx, ry, rz, cx, cy, cz
 
+      do k = 1, nDir
       do node = 1, nNodes
-         px = du_glob(4, node)
-         py = du_glob(5, node)
-         pz = du_glob(6, node)
+         px = du_glob(iRot(k), node)
+         py = du_glob(iRot(k)+1, node)
+         pz = du_glob(iRot(k)+2, node)
          ! a = sin(t)/t and b = (1 - cos(t))/t**2, the latter without cancellation
          t2 = px*px + py*py + pz*pz
          if (t2 .lt. ROT_SERIES_LIMIT) then
@@ -682,17 +707,18 @@ contains
          ! Column by column: R(:, j) += a*(dphi x r) + b*(dphi x (dphi x r)),
          ! with r = R(:, j)
          do j = 1, nDimSpace
-            rx = rbar(1, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 1)
-            ry = rbar(2, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 2)
-            rz = rbar(3, j, node) + merge(1.0_wp, 0.0_wp, j .eq. 3)
+            rx = rbar(1, j, node, k) + merge(1.0_wp, 0.0_wp, j .eq. 1)
+            ry = rbar(2, j, node, k) + merge(1.0_wp, 0.0_wp, j .eq. 2)
+            rz = rbar(3, j, node, k) + merge(1.0_wp, 0.0_wp, j .eq. 3)
             cx = py*rz - pz*ry
             cy = pz*rx - px*rz
             cz = px*ry - py*rx
-            rbar(1, j, node) = rbar(1, j, node) + (a*cx + b*(py*cz - pz*cy))
-            rbar(2, j, node) = rbar(2, j, node) + (a*cy + b*(pz*cx - px*cz))
-            rbar(3, j, node) = rbar(3, j, node) + (a*cz + b*(px*cy - py*cx))
+            rbar(1, j, node, k) = rbar(1, j, node, k) + (a*cx + b*(py*cz - pz*cy))
+            rbar(2, j, node, k) = rbar(2, j, node, k) + (a*cy + b*(pz*cx - px*cz))
+            rbar(3, j, node, k) = rbar(3, j, node, k) + (a*cz + b*(px*cy - py*cx))
          end do
-         if (mod(kinc, ROT_ORTHO_INTERVAL) .eq. 0) call orthonormalize_rotation(rbar(:, :, node))
+         if (mod(kinc, ROT_ORTHO_INTERVAL) .eq. 0) call orthonormalize_rotation(rbar(:, :, node, k))
+      end do
       end do
    end subroutine
 
@@ -712,12 +738,17 @@ contains
    !=======================================================================
 
    !> Lumped mass of one node of the quad X of the given area, (18.10): m_trans
-   !> on each translation, m_rot on each rotation (drilling included).
-   pure subroutine lumped_nodal_mass(rho, thick, X, area, m_trans, m_rot)
-     real(wp), intent(in) :: rho, thick, X(nDimSpace, nNodes), area
-     real(wp), intent(out) :: m_trans, m_rot
+   !> on each translation, m_rot(k) on each rotation of the director k (drilling included).
+   !> rin(k) is the rotary inertia per area of the director k; for a homogeneous section it
+   !> is rho*thick**3/12, which gives (18.10).
+   pure subroutine lumped_nodal_mass(rho, thick, rin, X, area, m_trans, m_rot)
+     real(wp), intent(in) :: rho, thick, rin(nDir), X(nDimSpace, nNodes), area
+     real(wp), intent(out) :: m_trans, m_rot(nDir)
+     integer :: k
      m_trans = rho*thick*area/4.0_wp
-     m_rot   = rotary_scale(thick, X, area)*rho*area*thick**3/48.0_wp
+     do k = 1, nDir
+        m_rot(k) = rotary_scale(sqrt(12.0_wp*rin(k)/(rho*thick)), X, area)*rin(k)*area/4.0_wp
+     end do
    end subroutine
 
    !> Scaling factor of the rotary inertia, (18.10a), of the quad X of the given
@@ -825,8 +856,8 @@ contains
       !! Material call for one integration point; stores eps/sig resultants.
       class(material_t), intent(in) :: mat
       real(wp), intent(inout) :: svip(:)  !! this IP's block, size nsv_per_ip
-      real(wp), intent(in) :: eps(8), dtime
-      real(wp), intent(out) :: sig(8)
+      real(wp), intent(in) :: eps(nEps), dtime
+      real(wp), intent(out) :: sig(nSig)
       real(wp) :: svmat0(mat%nstatev)
 
       svmat0 = svip(svMat:)

@@ -11,8 +11,8 @@ program vuel_dump
   use material_registry, only: materials_init
   implicit none
 
-  integer, parameter :: nblock = 5, nnode = 4, ndofel = 24, mcrd = 3
-  integer, parameter :: nsvars = 116, nprops = 1, njprops = 1, npredef = 1
+  integer, parameter :: nblock = 5, nnode = 8, ndofel = 36, mcrd = 3
+  integer, parameter :: nsvars = 202, nprops = 1, njprops = 1, npredef = 1
   real(wp), parameter :: h = 0.05_wp
 
   real(wp) :: rhs(nblock, ndofel), amass(nblock, ndofel, ndofel)
@@ -29,7 +29,7 @@ program vuel_dump
   call materials_init()
   open(newunit=unit, file='vuel_dump.txt', status='replace')
 
-  do slot = 1, 2
+  do slot = 1, 3
     seed = 12345
     jprops(1) = slot
     props = 0.0_wp
@@ -41,11 +41,12 @@ program vuel_dump
 
     ! Curved, slightly distorted quads, counterclockwise
     do k = 1, nblock
-      do n = 1, nnode
+      do n = 1, 4
         X(1) = h*merge(1.0_wp, 0.0_wp, n == 2 .or. n == 3) + 0.1_wp*h*rnd(seed) + h*k
         X(2) = h*merge(1.0_wp, 0.0_wp, n == 3 .or. n == 4) + 0.1_wp*h*rnd(seed)
         X(3) = 2.0_wp*(X(1)**2 + X(2)**2) + 0.05_wp*h*rnd(seed)
         coords(k, n, :) = X
+        coords(k, n + 4, :) = X ! the companion node
       end do
     end do
 
@@ -62,7 +63,7 @@ program vuel_dump
       th = real(inc, wp)*[0.7_wp, -0.4_wp, 1.1_wp]
       call rodrigues(th, Q)
       do k = 1, nblock
-        do n = 1, nnode
+        do n = 1, 4
           X = coords(k, n, :)
           d = 1.0e-3_wp*h*[rnd(seed), rnd(seed), rnd(seed)]
           xn = matmul(Q, X + d) + [0.01_wp, -0.02_wp, 0.03_wp]
@@ -71,6 +72,10 @@ program vuel_dump
           v(k, 6*(n-1)+1:6*(n-1)+3) = 0.1_wp*[rnd(seed), rnd(seed), rnd(seed)]
           v(k, 6*(n-1)+4:6*(n-1)+6) = [rnd(seed), rnd(seed), rnd(seed)]
           du(k, 6*(n-1)+4:6*(n-1)+6) = 1.0e-2_wp*real(n, wp)*th
+          ! the soft rotation of the companion node
+          u(k, 24+3*(n-1)+1:24+3*(n-1)+3) = th + 1.0e-3_wp*[rnd(seed), rnd(seed), rnd(seed)]
+          v(k, 24+3*(n-1)+1:24+3*(n-1)+3) = [rnd(seed), rnd(seed), rnd(seed)]
+          du(k, 24+3*(n-1)+1:24+3*(n-1)+3) = 2.0e-2_wp*real(n, wp)*th
         end do
       end do
       lflags = [1, 1, 2]

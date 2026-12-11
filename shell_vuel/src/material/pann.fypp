@@ -37,7 +37,7 @@ module material_pann_nd_gl_eps_to_nd_pot
   !! The resultants follow as `sig = d pot / d eps` by differentiating that
   !! whole chain, so the strain scaling of step 1 is carried into the
   !! resultants by the chain rule rather than applied to them separately.
-  use material_base, only: wp, material_t
+  use material_base, only: wp, material_t, nsec, IDX_HARD
   use nn_linear, only: linear_t
   use nn_mlp, only: mlp_t
   use nn_activation, only: act_from_name, ACT_LINEAR
@@ -211,7 +211,9 @@ contains
     ! `potential` carries the thickness scaling of the curvatures, so the
     ! encoding is not repeated here.
     call self%potential(epsd, potd(1))
-    self%c0 = ad_hess(potd(1))
+    self%c0 = 0.0_wp
+    self%c0(IDX_HARD, IDX_HARD) = ad_hess(potd(1))
+    self%rinertia = self%rho*self%t**3/12.0_wp
 
     if (.not. (self%c0(1, 1) > 0.0_wp)) then
       msg = 'the initial membrane stiffness of the trained potential is '// &
@@ -240,18 +242,20 @@ contains
     !! they come out of one differentiated evaluation of it rather than
     !! from a second, separately trained map.
     class(pann_nd_gl_eps_to_nd_pot_shell_t), intent(in) :: self
-    real(wp), intent(in) :: eps(N_EPS), sv0(:), dtime
+    real(wp), intent(in) :: eps(nsec), sv0(:), dtime
     real(wp), intent(inout) :: sv1(:)
-    real(wp), intent(out) :: sig(N_EPS)
+    real(wp), intent(out) :: sig(nsec)
 
     ! One seed direction per strain, so the eight resultants come out of a
     ! single evaluation of the potential.
     type(${RESP}$) :: epsd(N_EPS), potd
 
-    call ad_seed(epsd, eps)
+    ! A single director law: membrane, curvature and shear of the hard director only
+    call ad_seed(epsd, eps(IDX_HARD))
     call self%potential(epsd, potd)
 
-    sig = ad_grad(potd)
+    sig = 0.0_wp
+    sig(IDX_HARD) = ad_grad(potd)
   end subroutine
 
 #:for T, _, _ in AD_TYPES
